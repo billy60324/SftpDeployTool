@@ -1,4 +1,4 @@
-"""FastAPI 路由、統一錯誤處理與內嵌靜態前端資源服務 (SPEC v1.1.0)。"""
+"""FastAPI 路由、統一錯誤處理與內嵌靜態前端資源服務 (SPEC v1.2.0)。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from app.weblogic_client import test_weblogic_server_connection
 
 
 async def _parse_json_body(request: Request) -> dict[str, Any]:
-    """解析並驗證 Content-Type: application/json 請求主體 (SPEC 15.1, 15.6)。"""
+    """解析並驗證 Content-Type: application/json 請求主體。"""
     content_type = request.headers.get("content-type", "")
     if "application/json" not in content_type.lower():
         raise AppError(
@@ -71,7 +71,7 @@ def create_app(
 
     app = FastAPI(
         title="Windows 本機 SFTP 檔案上傳工具",
-        version="1.1.0",
+        version="1.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -79,6 +79,16 @@ def create_app(
 
     app.state.config_store = store
     app.state.job_manager = jobs
+
+    @app.middleware("http")
+    async def disable_static_browser_cache(request: Request, call_next: Callable[..., Any]) -> Response:
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
 
     # -------------------- 統一例外處理 --------------------
 
@@ -114,10 +124,7 @@ def create_app(
 
     @app.post("/api/shutdown")
     async def shutdown_app() -> dict[str, Any]:
-        """
-        依 SPEC 10.4 安全退出：
-        若有工作執行中，回傳 409 DEPLOYMENT_ALREADY_RUNNING 提示使用者等待工作完成。
-        """
+        """安全退出：若有工作執行中，回傳 409 DEPLOYMENT_ALREADY_RUNNING。"""
         active_id = jobs.get_active_job_id()
         if active_id is not None:
             raise AppError(
@@ -137,7 +144,7 @@ def create_app(
 
         return {"status": "SHUTTING_DOWN", "message": "本機服務即將關閉。"}
 
-    # -------------------- 設定檔匯出與匯入 API (SPEC v1.1.0 第 8 章) --------------------
+    # -------------------- 設定檔匯出與匯入 API --------------------
 
     @app.get("/api/config/export")
     async def export_config() -> dict[str, Any]:
@@ -166,6 +173,12 @@ def create_app(
     async def create_server(request: Request) -> dict[str, Any]:
         payload = await _parse_json_body(request)
         return store.create_server(payload)
+
+    @app.put("/api/servers/reorder")
+    async def reorder_servers(request: Request) -> dict[str, Any]:
+        payload = await _parse_json_body(request)
+        reordered = store.reorder_servers(payload.get("serverIds"))
+        return {"servers": reordered}
 
     @app.put("/api/servers/{server_id}")
     async def update_server(server_id: str, request: Request) -> dict[str, Any]:
@@ -206,6 +219,12 @@ def create_app(
     async def list_profiles() -> dict[str, Any]:
         return {"deploymentProfiles": store.list_profiles()}
 
+    @app.put("/api/profiles/reorder")
+    async def reorder_profiles(request: Request) -> dict[str, Any]:
+        payload = await _parse_json_body(request)
+        reordered = store.reorder_profiles(payload.get("profileIds"))
+        return {"deploymentProfiles": reordered}
+
     @app.get("/api/profiles/{profile_id}")
     async def get_profile(profile_id: str) -> dict[str, Any]:
         return store.get_profile(profile_id)
@@ -231,7 +250,8 @@ def create_app(
     async def create_deployment(request: Request) -> dict[str, Any]:
         payload = await _parse_json_body(request)
         profile_id = payload.get("profileId")
-        return jobs.start_deployment(profile_id)
+        ap_target_id = payload.get("apTargetId")
+        return jobs.start_deployment(profile_id, ap_target_id=ap_target_id)
 
     @app.get("/api/deployments/active")
     async def get_active_deployment() -> dict[str, Any]:

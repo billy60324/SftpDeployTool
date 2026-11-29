@@ -1010,12 +1010,12 @@ def test_ac32_config_export_and_import_overwrite_and_merge(tmp_path: Path) -> No
         },
     ).json()
 
-    # 匯出設定檔
+    # 匯出設定檔 (v1.2.0 升級為 schemaVersion: 3)
     exp_resp = client_a.get("/api/config/export")
     assert exp_resp.status_code == 200
     exported_data = exp_resp.json()
     assert exported_data["exportType"] == "SftpDeployToolConfig"
-    assert exported_data["schemaVersion"] == 2
+    assert exported_data["schemaVersion"] == 3
     assert len(exported_data["servers"]) == 1
     assert len(exported_data["deploymentProfiles"]) == 1
     assert exported_data["servers"][0]["passwordBase64"] != ""
@@ -1062,8 +1062,9 @@ def test_ac32_config_export_and_import_overwrite_and_merge(tmp_path: Path) -> No
     assert imp_overwrite.json()["profileCount"] == 1
     final_profiles = client_b.get("/api/profiles").json()["deploymentProfiles"]
     assert final_profiles[0]["id"] == prof1["id"]
-    assert final_profiles[0]["weblogicRedeploy"]["enabled"] is True
-    assert final_profiles[0]["weblogicRedeploy"]["appName"] == "App1_EAR"
+    assert final_profiles[0]["mode"] == "weblogic"
+    assert final_profiles[0]["weblogic"]["redeployEnabled"] is True
+    assert final_profiles[0]["weblogic"]["apTargets"][0]["appName"] == "App1_EAR"
 
 
 def test_ac33_ac34_ac35_ac36_weblogic_connection_and_redeploy_workflow(
@@ -1369,11 +1370,550 @@ def test_ac37_backward_compatibility_with_v1_configs_and_logs(tmp_path: Path) ->
     profiles = client.get("/api/profiles").json()["deploymentProfiles"]
     assert len(profiles) == 1
     assert profiles[0]["id"] == "prof-legacy-01"
-    assert profiles[0]["weblogicRedeploy"]["enabled"] is False
+    assert profiles[0]["mode"] == "standard"
+    assert len(profiles[0]["files"]) == 1
 
     legacy_job = client.get("/api/deployments/job-20261019T083000Z-legacy").json()
     assert legacy_job["status"] == "SUCCEEDED"
     assert legacy_job["weblogicRedeploy"]["enabled"] is False
+    assert legacy_job["selectedAp"] is None
+
+
+# ==================== v1.2.0 新增驗收測試 (AC-38 ~ AC-46) ====================
+
+
+def test_ac38_ac39_ac40_ac41_weblogic_multi_ap_single_select_deploy_and_history(
+    tmp_path: Path, sftp_server: EmbeddedSftpTestServer
+) -> None:
+    """
+    AC-38: 佈署設定支援 standard 與 weblogic（共用本機檔 + 共用單一 redeployEnabled + 多組 AP 目標）雙模式建立、修改與保存。
+    AC-39: weblogic 模式保存 remotePathTemplate、appNameTemplate 與多組 apTargets（含重複 apCode 防呆）。
+    AC-40: 觸發 weblogic 模式時單選 1 個 AP 執行，僅上傳至該 AP 目標路徑，並依共用 redeployEnabled 決定是否執行 Redeploy。
+    AC-41: 即時進度與歷史工作紀錄（列表與明細）明確紀錄並回傳 selectedAp。
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    wl_calls: list[dict[str, Any]] = []
+    expected_auth = "Basic " + base64.b64encode(b"system:wlpw123").decode("ascii")
+
+    class MultiApMockWLHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            if self.headers.get("Authorization") != expected_auth:
+                self._send_json(401, {"error": "Unauthorized"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            wl_calls.append({"path": self.path, "body": json.loads(raw_body)})
+            self._send_json(200, {"state": "STATE_COMPLETED", "progress": "success"})
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), MultiApMockWLHandler)
+    wl_port = httpd.server_port
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    try:
+        base_dir = tmp_path / "v120_app"
+        app = create_app(base_dir=base_dir)
+        client = TestClient(app)
+
+        srv_id = client.post(
+            "/api/servers",
+            json={
+                "name": "PMC WebLogic Server",
+                "host": sftp_server.host,
+                "port": sftp_server.port,
+                "username": sftp_server.username,
+                "password": sftp_server.password,
+                "weblogic": {
+                    "adminUrl": f"http://127.0.0.1:{wl_port}",
+                    "username": "system",
+                    "password": "wlpw123",
+                    "restVersion": "12.2.1.3.0",
+                },
+            },
+        ).json()["id"]
+
+        ear_file = tmp_path / "PMCForcastSystemEAR.ear"
+        ear_file.write_bytes(b"MULTI_AP_EAR_PAYLOAD")
+
+        for code in ("7011", "7013", "7015"):
+            (sftp_server.root_dir / "upload" / f"app_{code}").mkdir(parents=True, exist_ok=True)
+
+        # 驗證重複 apCode 會被拒絕
+        dup_resp = client.post(
+            "/api/profiles",
+            json={
+                "name": "Dup AP Profile",
+                "mode": "weblogic",
+                "serverId": srv_id,
+                "weblogic": {
+                    "localPath": str(ear_file),
+                    "redeployEnabled": True,
+                    "apTargets": [
+                        {
+                            "apCode": "7011",
+                            "remotePath": "/upload/app_7011/app.ear",
+                            "appName": "App_7011",
+                        },
+                        {
+                            "apCode": "7011",
+                            "remotePath": "/upload/app_7013/app.ear",
+                            "appName": "App_7013",
+                        },
+                    ],
+                },
+            },
+        )
+        assert dup_resp.status_code == 400
+        assert dup_resp.json()["error"]["code"] == ErrorCode.CONFIG_INVALID
+
+        # AC-38, AC-39: 建立包含 7011, 7013, 7015 三個 AP 的 weblogic 模式佈署設定
+        create_resp = client.post(
+            "/api/profiles",
+            json={
+                "name": "PMCForcastSystem",
+                "mode": "weblogic",
+                "serverId": srv_id,
+                "weblogic": {
+                    "localPath": str(ear_file),
+                    "redeployEnabled": True,
+                    "remotePathTemplate": "/upload/app_{ap}/PMCForcastSystemEAR_{ap}.ear",
+                    "appNameTemplate": "PMCForcastSystemEAR_{ap}",
+                    "apTargets": [
+                        {
+                            "apCode": "7011",
+                            "remotePath": "/upload/app_7011/PMCForcastSystemEAR_7011.ear",
+                            "appName": "PMCForcastSystemEAR_7011",
+                        },
+                        {
+                            "apCode": "7013",
+                            "remotePath": "/upload/app_7013/PMCForcastSystemEAR_7013.ear",
+                            "appName": "PMCForcastSystemEAR_7013",
+                            "targets": "Cluster_7013",
+                        },
+                        {
+                            "apCode": "7015",
+                            "remotePath": "/upload/app_7015/PMCForcastSystemEAR_7015.ear",
+                            "appName": "PMCForcastSystemEAR_7015",
+                        },
+                    ],
+                },
+            },
+        )
+        assert create_resp.status_code == 201
+        prof = create_resp.json()
+        prof_id = prof["id"]
+        ap_targets = prof["weblogic"]["apTargets"]
+        assert len(ap_targets) == 3
+        ap_7013_id = next(a["id"] for a in ap_targets if a["apCode"] == "7013")
+        ap_7015_id = next(a["id"] for a in ap_targets if a["apCode"] == "7015")
+
+        # 檢查寫入磁碟之 deployments.json 為 schemaVersion: 3
+        disk_dep = json.loads((base_dir / "deployments.json").read_text(encoding="utf-8"))
+        assert disk_dep["schemaVersion"] == 3
+
+        # 多 AP 設定若觸發時未傳入 apTargetId，必須拒絕執行
+        missing_ap_resp = client.post("/api/deployments", json={"profileId": prof_id})
+        assert missing_ap_resp.status_code == 400
+
+        # AC-40, AC-41: 單選 7013 觸發佈署（redeployEnabled=True）
+        dep_7013 = client.post(
+            "/api/deployments",
+            json={"profileId": prof_id, "apTargetId": ap_7013_id},
+        )
+        assert dep_7013.status_code == 202
+        job_7013 = wait_for_job_completion(client, dep_7013.json()["jobId"])
+        assert job_7013["status"] == "SUCCEEDED"
+        assert job_7013["mode"] == "weblogic"
+        assert job_7013["selectedAp"]["apCode"] == "7013"
+        assert job_7013["selectedAp"]["redeployEnabled"] is True
+        assert job_7013["weblogicRedeploy"]["status"] == "SUCCEEDED"
+
+        # 確認只有 7013 的遠端檔案被上傳，7011 與 7015 未被寫入
+        assert (
+            sftp_server.root_dir / "upload" / "app_7013" / "PMCForcastSystemEAR_7013.ear"
+        ).read_bytes() == b"MULTI_AP_EAR_PAYLOAD"
+        assert not (
+            sftp_server.root_dir / "upload" / "app_7011" / "PMCForcastSystemEAR_7011.ear"
+        ).exists()
+        assert not (
+            sftp_server.root_dir / "upload" / "app_7015" / "PMCForcastSystemEAR_7015.ear"
+        ).exists()
+
+        # 確認 WebLogic API 只針對 PMCForcastSystemEAR_7013 呼叫一次
+        assert len(wl_calls) == 1
+        assert (
+            wl_calls[0]["path"]
+            == "/management/weblogic/12.2.1.3.0/edit/appDeployments/PMCForcastSystemEAR_7013/redeploy"
+        )
+        assert wl_calls[0]["body"] == {"targets": ["Cluster_7013"]}
+
+        # 修改設定將共用 redeployEnabled 改為 False，再單選 7015 佈署 -> 僅 SFTP 上傳不呼叫 WebLogic
+        prof["weblogic"]["redeployEnabled"] = False
+        upd_resp = client.put(f"/api/profiles/{prof_id}", json=prof)
+        assert upd_resp.status_code == 200
+        assert upd_resp.json()["weblogic"]["redeployEnabled"] is False
+
+        dep_7015 = client.post(
+            "/api/deployments",
+            json={"profileId": prof_id, "apTargetId": ap_7015_id},
+        )
+        assert dep_7015.status_code == 202
+        job_7015 = wait_for_job_completion(client, dep_7015.json()["jobId"])
+        assert job_7015["status"] == "SUCCEEDED"
+        assert job_7015["selectedAp"]["apCode"] == "7015"
+        assert job_7015["selectedAp"]["redeployEnabled"] is False
+        assert job_7015["weblogicRedeploy"]["status"] == "DISABLED"
+        assert (
+            sftp_server.root_dir / "upload" / "app_7015" / "PMCForcastSystemEAR_7015.ear"
+        ).read_bytes() == b"MULTI_AP_EAR_PAYLOAD"
+        assert len(wl_calls) == 1  # 未增加 WebLogic 呼叫次數
+
+        # AC-41: 分頁歷史紀錄摘要亦包含 selectedAp
+        hist = client.get("/api/deployments?page=1&pageSize=10").json()
+        assert hist["total"] == 2
+        assert hist["items"][0]["selectedAp"]["apCode"] == "7015"
+        assert hist["items"][1]["selectedAp"]["apCode"] == "7013"
+    finally:
+        httpd.shutdown()
+
+
+def test_ac42_import_v1_1_0_real_world_deployments_config(tmp_path: Path) -> None:
+    """
+    AC-42: 匯入設定功能完整向下相容 v1.1.0 (schemaVersion: 2) 設定檔，
+    舊版單檔 WebLogic 設定自動轉為 weblogic 模式（含自動推導 apCode 與 {ap} 範本），一般設定轉為 standard 模式。
+    """
+    base_dir = tmp_path / "import_v110_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+
+    pw_b64 = base64.b64encode(b"secret123").decode("ascii")
+    v110_backup = {
+        "exportType": "SftpDeployToolConfig",
+        "schemaVersion": 2,
+        "servers": [
+            {
+                "id": "srv-17b8a50c",
+                "name": "Loader Server",
+                "host": "10.10.1.1",
+                "port": 22,
+                "username": "loader",
+                "passwordBase64": pw_b64,
+            },
+            {
+                "id": "srv-b559eb74",
+                "name": "WLS Server",
+                "host": "10.10.1.2",
+                "port": 22,
+                "username": "weblogic",
+                "passwordBase64": pw_b64,
+                "weblogic": {
+                    "adminUrl": "http://wls-admin:7001",
+                    "username": "system",
+                    "passwordBase64": pw_b64,
+                    "restVersion": "12.2.1.3.0",
+                },
+            },
+        ],
+        "deploymentProfiles": [
+            {
+                "id": "prof-f2b86806",
+                "name": "Loader_PMC_RL_jar",
+                "serverId": "srv-17b8a50c",
+                "files": [
+                    {
+                        "id": "file-8ee8441b",
+                        "localPath": "D:\\GitProject\\Loader_PMC.jar",
+                        "remotePath": "/data/loader/Loader_PMC_RL.jar",
+                    }
+                ],
+                "weblogicRedeploy": {
+                    "enabled": False,
+                    "appName": "",
+                    "targets": "",
+                    "timeoutSeconds": 300,
+                    "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
+                    "requestBodyJson": "",
+                },
+            },
+            {
+                "id": "prof-5ef874bc",
+                "name": "(7011) PMCForcastSystem",
+                "serverId": "srv-b559eb74",
+                "files": [
+                    {
+                        "id": "file-519619ec",
+                        "localPath": "D:\\GitProject\\PMCForcastSystemEAR.ear",
+                        "remotePath": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7011.ear/app/PMCForcastSystemEAR_7011.ear",
+                    }
+                ],
+                "weblogicRedeploy": {
+                    "enabled": True,
+                    "appName": "PMCForcastSystemEAR_7011",
+                    "targets": "",
+                    "timeoutSeconds": 300,
+                    "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
+                    "requestBodyJson": "",
+                },
+            },
+            {
+                "id": "prof-4244556c",
+                "name": "Loader_PMC_MQ_jar (Mapping File)",
+                "serverId": "srv-17b8a50c",
+                "files": [
+                    {
+                        "id": "file-94842d05",
+                        "localPath": "D:\\GitProject\\Loader_PMC.jar",
+                        "remotePath": "/data/loader/Loader_PMC_MQ.jar",
+                    },
+                    {
+                        "id": "file-4588657a",
+                        "localPath": "D:\\GitProject\\BPA_ASSY_PURCHASE_PRICE.csv",
+                        "remotePath": "/data/loader/BPA_ASSY_PURCHASE_PRICE.csv",
+                    },
+                ],
+                "weblogicRedeploy": {
+                    "enabled": False,
+                    "appName": "",
+                    "targets": "",
+                    "timeoutSeconds": 300,
+                    "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
+                    "requestBodyJson": "",
+                },
+            },
+        ],
+    }
+
+    imp_resp = client.post(
+        "/api/config/import",
+        json={"mode": "overwrite", "data": v110_backup},
+    )
+    assert imp_resp.status_code == 200
+    assert imp_resp.json()["profileCount"] == 3
+
+    profiles = client.get("/api/profiles").json()["deploymentProfiles"]
+    assert profiles[0]["id"] == "prof-f2b86806"
+    assert profiles[0]["mode"] == "standard"
+
+    # 驗證 (7011) PMCForcastSystem 自動轉型為 weblogic 模式且自動推導出 apCode="7011" 與 {ap} 範本
+    wl_prof = profiles[1]
+    assert wl_prof["id"] == "prof-5ef874bc"
+    assert wl_prof["mode"] == "weblogic"
+    assert wl_prof["weblogic"]["localPath"] == "D:\\GitProject\\PMCForcastSystemEAR.ear"
+    assert wl_prof["weblogic"]["redeployEnabled"] is True
+    assert (
+        wl_prof["weblogic"]["remotePathTemplate"]
+        == "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_{ap}.ear/app/PMCForcastSystemEAR_{ap}.ear"
+    )
+    assert wl_prof["weblogic"]["appNameTemplate"] == "PMCForcastSystemEAR_{ap}"
+    assert len(wl_prof["weblogic"]["apTargets"]) == 1
+    assert wl_prof["weblogic"]["apTargets"][0]["apCode"] == "7011"
+    assert wl_prof["weblogic"]["apTargets"][0]["appName"] == "PMCForcastSystemEAR_7011"
+
+    assert profiles[2]["id"] == "prof-4244556c"
+    assert profiles[2]["mode"] == "standard"
+    assert len(profiles[2]["files"]) == 2
+
+
+def test_ac43_ac44_copy_profile_and_server_with_safe_password_inheritance(
+    tmp_path: Path, sftp_server: EmbeddedSftpTestServer
+) -> None:
+    """
+    AC-43: 佈署設定支援複製內容新增獨立設定檔。
+    AC-44: Server 設定支援透過 copyFromServerId 在未重填密碼時安全沿用來源 SFTP 與 WebLogic 密碼，不外洩密碼。
+    """
+    base_dir = tmp_path / "copy_test_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+
+    orig_srv = client.post(
+        "/api/servers",
+        json={
+            "name": "Prod Server",
+            "host": sftp_server.host,
+            "port": sftp_server.port,
+            "username": sftp_server.username,
+            "password": sftp_server.password,
+            "weblogic": {
+                "adminUrl": "http://wls-prod:7001",
+                "username": "system",
+                "password": "wl-secret-password",
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    ).json()
+
+    # 測試 copyFromServerId 指向不存在的 Server 回傳 404
+    bad_copy = client.post(
+        "/api/servers",
+        json={
+            "name": "Bad Copy",
+            "host": "10.0.0.9",
+            "port": 22,
+            "username": "user",
+            "copyFromServerId": "srv-does-not-exist",
+        },
+    )
+    assert bad_copy.status_code == 404
+    assert bad_copy.json()["error"]["code"] == ErrorCode.SERVER_NOT_FOUND
+
+    # AC-44: 複製新增 Server，不傳入 password 與 weblogic.password -> 自動安全沿用原密碼
+    copied_srv_resp = client.post(
+        "/api/servers",
+        json={
+            "name": "Prod Server (複製)",
+            "host": sftp_server.host,
+            "port": sftp_server.port,
+            "username": sftp_server.username,
+            "copyFromServerId": orig_srv["id"],
+            "weblogic": {
+                "adminUrl": "http://wls-qas:7001",
+                "username": "system",
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    )
+    assert copied_srv_resp.status_code == 201
+    copied_srv = copied_srv_resp.json()
+    assert copied_srv["id"] != orig_srv["id"]
+    assert copied_srv["hasPassword"] is True
+    assert copied_srv["weblogic"]["configured"] is True
+    assert copied_srv["weblogic"]["hasPassword"] is True
+    assert "password" not in json.dumps(copied_srv)
+    assert "wl-secret-password" not in json.dumps(copied_srv)
+
+    # 驗證沿用的 SFTP 密碼確實可成功通過 SFTP 連線測試！
+    test_conn = client.post(f"/api/servers/{copied_srv['id']}/test-connection")
+    assert test_conn.status_code == 200
+
+    # 檢查 servers.json 中新舊兩筆 WebLogic passwordBase64 一致
+    raw_servers = json.loads((base_dir / "servers.json").read_text(encoding="utf-8"))["servers"]
+    assert raw_servers[1]["weblogic"]["passwordBase64"] == raw_servers[0]["weblogic"]["passwordBase64"]
+
+    # AC-43: 建立並複製多 AP 佈署設定
+    orig_prof = client.post(
+        "/api/profiles",
+        json={
+            "name": "PMCSystemEAR",
+            "mode": "weblogic",
+            "serverId": orig_srv["id"],
+            "weblogic": {
+                "localPath": "D:\\Build\\PMCSystemEAR.ear",
+                "redeployEnabled": True,
+                "apTargets": [
+                    {
+                        "apCode": "7011",
+                        "remotePath": "/upload/PMCSystemEAR_7011.ear",
+                        "appName": "PMCSystemEAR_7011",
+                    },
+                    {
+                        "apCode": "7802",
+                        "remotePath": "/upload/PMCSystemEAR_7802.ear",
+                        "appName": "PMCSystemEAR_7802",
+                    },
+                ],
+            },
+        },
+    ).json()
+
+    copied_prof_resp = client.post(
+        "/api/profiles",
+        json={
+            "name": f"{orig_prof['name']} (複製)",
+            "mode": orig_prof["mode"],
+            "serverId": copied_srv["id"],
+            "weblogic": {
+                "localPath": orig_prof["weblogic"]["localPath"],
+                "redeployEnabled": orig_prof["weblogic"]["redeployEnabled"],
+                "apTargets": [
+                    {
+                        "apCode": ap["apCode"],
+                        "remotePath": ap["remotePath"],
+                        "appName": ap["appName"],
+                    }
+                    for ap in orig_prof["weblogic"]["apTargets"]
+                ],
+            },
+        },
+    )
+    assert copied_prof_resp.status_code == 201
+    copied_prof = copied_prof_resp.json()
+    assert copied_prof["id"] != orig_prof["id"]
+    assert copied_prof["name"] == "PMCSystemEAR (複製)"
+    assert len(copied_prof["weblogic"]["apTargets"]) == 2
+
+
+def test_ac45_ac46_reorder_servers_and_profiles(tmp_path: Path) -> None:
+    """
+    AC-45: 佈署設定清單支援前後調整排序並立即保存於 deployments.json（重啟後順序不變）。
+    AC-46: Server 清單支援前後調整排序並立即保存於 servers.json（重啟後順序不變）。
+    """
+    base_dir = tmp_path / "reorder_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+
+    srv_ids: list[str] = []
+    for i in range(1, 4):
+        s = client.post(
+            "/api/servers",
+            json={
+                "name": f"Server {i}",
+                "host": f"10.0.0.{i}",
+                "port": 22,
+                "username": "deploy",
+                "password": f"pw{i}",
+            },
+        ).json()
+        srv_ids.append(s["id"])
+
+    prof_ids: list[str] = []
+    for i in range(1, 4):
+        p = client.post(
+            "/api/profiles",
+            json={
+                "name": f"Profile {i}",
+                "mode": "standard",
+                "serverId": srv_ids[0],
+                "files": [{"localPath": f"C:\\Build\\f{i}.jar", "remotePath": f"/opt/f{i}.jar"}],
+            },
+        ).json()
+        prof_ids.append(p["id"])
+
+    # 驗證遺漏或重複 ID 的非法排序請求會被拒絕 (400 CONFIG_INVALID)
+    assert client.put("/api/servers/reorder", json={"serverIds": srv_ids[:2]}).status_code == 400
+    assert (
+        client.put("/api/servers/reorder", json={"serverIds": [srv_ids[0], srv_ids[0], srv_ids[1]]}).status_code
+        == 400
+    )
+    assert client.put("/api/profiles/reorder", json={"profileIds": prof_ids[:2]}).status_code == 400
+
+    # AC-46: 調整 Server 排序為 [S3, S1, S2]
+    new_srv_order = [srv_ids[2], srv_ids[0], srv_ids[1]]
+    r_srv = client.put("/api/servers/reorder", json={"serverIds": new_srv_order})
+    assert r_srv.status_code == 200
+    assert [s["id"] for s in r_srv.json()["servers"]] == new_srv_order
+
+    # AC-45: 調整 Profile 排序為 [P2, P3, P1]
+    new_prof_order = [prof_ids[1], prof_ids[2], prof_ids[0]]
+    r_prof = client.put("/api/profiles/reorder", json={"profileIds": new_prof_order})
+    assert r_prof.status_code == 200
+    assert [p["id"] for p in r_prof.json()["deploymentProfiles"]] == new_prof_order
+
+    # 模擬重啟應用程式，確認磁碟設定檔順序已永久保存
+    client_restarted = TestClient(create_app(base_dir=base_dir))
+    assert [s["id"] for s in client_restarted.get("/api/servers").json()["servers"]] == new_srv_order
+    assert [
+        p["id"] for p in client_restarted.get("/api/profiles").json()["deploymentProfiles"]
+    ] == new_prof_order
+
 
 
 

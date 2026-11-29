@@ -1,5 +1,5 @@
 """
-自動化打包腳本：使用 PyInstaller (--onedir) 建置免安裝 Windows x64 交付包 (SPEC 第 3, 5, 20 章)。
+自動化打包腳本：使用 PyInstaller (--onedir) 建置免安裝 Windows x64 交付包 (SPEC v1.2.0)。
 產出位置：release/SftpDeployTool/
 """
 
@@ -88,39 +88,39 @@ def build_release() -> None:
     release_root.mkdir(parents=True, exist_ok=True)
     shutil.copytree(dist_dir / "SftpDeployTool", target_pkg_dir)
 
-    # 建立初始設定檔與 logs/deployments 目錄 (SPEC 5, 20.4)
+    # 建立初始設定檔與 logs/deployments 目錄 (schemaVersion: 3)
     (target_pkg_dir / "appsettings.json").write_text(
-        json.dumps({"schemaVersion": 2, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 3, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (target_pkg_dir / "servers.json").write_text(
-        json.dumps({"schemaVersion": 2, "servers": []}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 3, "servers": []}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (target_pkg_dir / "deployments.json").write_text(
-        json.dumps({"schemaVersion": 2, "deploymentProfiles": []}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 3, "deploymentProfiles": []}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (target_pkg_dir / "logs" / "deployments").mkdir(parents=True, exist_ok=True)
 
-    # 複製操作與風險說明文件 (SPEC 20.5, 20.6)
+    # 複製操作與風險說明文件
     shutil.copy2(root_dir / "README.md", target_pkg_dir / "README.md")
 
     # 同時建立範例設定參考檔 examples/
     examples_dir = target_pkg_dir / "examples"
     examples_dir.mkdir(parents=True, exist_ok=True)
     (examples_dir / "appsettings.example.json").write_text(
-        json.dumps({"schemaVersion": 2, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 3, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (examples_dir / "servers.example.json").write_text(
         json.dumps(
             {
-                "schemaVersion": 2,
+                "schemaVersion": 3,
                 "servers": [
                     {
                         "id": "server-test-01",
-                        "name": "測試 Server 01",
+                        "name": "測試 WebLogic Server 01",
                         "host": "192.168.10.50",
                         "port": 22,
                         "username": "deploy",
@@ -143,33 +143,57 @@ def build_release() -> None:
     (examples_dir / "deployments.example.json").write_text(
         json.dumps(
             {
-                "schemaVersion": 2,
+                "schemaVersion": 3,
                 "deploymentProfiles": [
                     {
+                        "id": "profile-weblogic-multi-ap",
+                        "name": "PMCForcastSystem (WebLogic 多 AP)",
+                        "mode": "weblogic",
+                        "serverId": "server-test-01",
+                        "weblogic": {
+                            "localPath": "D:\\Build\\PMCForcastSystemEAR.ear",
+                            "redeployEnabled": True,
+                            "remotePathTemplate": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_{ap}.ear/app/PMCForcastSystemEAR_{ap}.ear",
+                            "appNameTemplate": "PMCForcastSystemEAR_{ap}",
+                            "timeoutSeconds": 300,
+                            "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
+                            "requestBodyJson": "",
+                            "apTargets": [
+                                {
+                                    "id": "ap-7011",
+                                    "apCode": "7011",
+                                    "remotePath": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7011.ear/app/PMCForcastSystemEAR_7011.ear",
+                                    "appName": "PMCForcastSystemEAR_7011",
+                                    "targets": "",
+                                },
+                                {
+                                    "id": "ap-7013",
+                                    "apCode": "7013",
+                                    "remotePath": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7013.ear/app/PMCForcastSystemEAR_7013.ear",
+                                    "appName": "PMCForcastSystemEAR_7013",
+                                    "targets": "",
+                                },
+                            ],
+                        },
+                    },
+                    {
                         "id": "profile-test-app",
-                        "name": "Test App 佈署",
+                        "name": "Test App 一般檔案佈署",
+                        "mode": "standard",
                         "serverId": "server-test-01",
                         "files": [
                             {
                                 "id": "file-01",
-                                "localPath": "C:\\Build\\App.Test.dll",
-                                "remotePath": "/opt/test-app/App.dll",
+                                "localPath": "C:\\Build\\App.Test.jar",
+                                "remotePath": "/opt/test-app/App.jar",
                             },
                             {
                                 "id": "file-02",
-                                "localPath": "C:\\Build\\appsettings.Test.json",
-                                "remotePath": "/opt/test-app/appsettings.json",
+                                "localPath": "C:\\Build\\mapping.csv",
+                                "remotePath": "/opt/test-app/mapping.csv",
                             },
                         ],
-                        "weblogicRedeploy": {
-                            "enabled": False,
-                            "appName": "",
-                            "targets": "",
-                            "timeoutSeconds": 300,
-                            "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
-                            "requestBodyJson": "",
-                        },
-                    }
+                    },
                 ],
             },
             ensure_ascii=False,

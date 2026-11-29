@@ -11,10 +11,17 @@
     viewingJobId: null,
     pollTimer: null,
     pendingConfirmProfileId: null,
+    pendingConfirmApTargetId: null,
     historyPage: 1,
     historyPageSize: 20,
     historyTotal: 0,
-    fileDrafts: [], // 佈署設定表單內的檔案對應陣列 [{ id, localPath, remotePath }]
+    fileDrafts: [], // standard 模式表單檔案對應 [{ id, localPath, remotePath }]
+    apDrafts: [], // weblogic 模式表單 AP 清單 [{ id, apCode, remotePath, appName, targets }]
+    copyFromServerId: null, // Server 複製草稿來源 ID
+    dragCtx: {
+      scope: null, // "servers" | "profiles" | "apDrafts"
+      fromIndex: null,
+    },
   };
 
   // -------------------- 工具函式 --------------------
@@ -36,6 +43,12 @@
     if (num < 1024) return num + " B";
     if (num < 1024 * 1024) return (num / 1024).toFixed(1) + " KB";
     return (num / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function basenameOfWindowsPath(p) {
+    if (!p) return "-";
+    const parts = String(p).split(/[\\/]/);
+    return parts[parts.length - 1] || p;
   }
 
   let toastTimeout = null;
@@ -65,6 +78,11 @@
     };
     const item = map[status] || { cls: "status-neutral", label: status || "-" };
     return `<span class="status-pill ${item.cls}">${escapeHtml(item.label)}</span>`;
+  }
+
+  function formatSelectedApBadgeHtml(selectedAp) {
+    if (!selectedAp || !selectedAp.apCode) return "";
+    return ` <span class="status-pill status-running">AP: ${escapeHtml(selectedAp.apCode)}</span>`;
   }
 
   function renderWeblogicLogsHtml(logs) {
@@ -146,11 +164,9 @@
       renderProfilesTable();
       renderDeployQuickList();
 
-      // 若頁面重整時有正在執行的工作，自動恢復追蹤 (SPEC 10.4)
       if (settings.activeJobId) {
         startPollingJob(settings.activeJobId);
       } else if (!state.viewingJobId) {
-        // 若尚無檢視中工作，嘗試載入最新一筆歷史工作顯示於右側面板
         const hist = await apiRequest("GET", "/api/deployments?page=1&pageSize=1");
         if (hist && hist.items && hist.items.length > 0) {
           await fetchAndRenderJobProgress(hist.items[0].jobId);
@@ -161,19 +177,21 @@
     }
   }
 
-  // -------------------- Server 管理 (SPEC 11.1 & v1.1.0 第 5 章) --------------------
+  // -------------------- Server 管理 (複製草稿 + 排序) --------------------
 
   function renderServersTable() {
     const tbody = document.getElementById("servers-tbody");
     if (!tbody) return;
 
     if (state.servers.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" class="text-muted" style="text-align:center;">目前尚無 Server 設定，請由右側表單新增。</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="text-muted" style="text-align:center;">目前尚無 Server 設定，請由右側表單新增。</td></tr>`;
       return;
     }
 
     tbody.innerHTML = state.servers
-      .map((srv) => {
+      .map((srv, idx) => {
+        const isFirst = idx === 0;
+        const isLast = idx === state.servers.length - 1;
         const refs = srv.referencedBy || [];
         const refsHtml =
           refs.length > 0
@@ -198,7 +216,14 @@
           : "";
 
         return `
-          <tr>
+          <tr class="sortable-row" draggable="true" data-drag-scope="servers" data-index="${idx}">
+            <td>
+              <div class="order-controls">
+                <span class="drag-handle" title="按住滑鼠拖曳排序">⠿</span>
+                <button type="button" class="btn btn-xs btn-secondary" data-action="move-server-up" data-index="${idx}" ${isFirst ? "disabled" : ""} title="上移">&uarr;</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-action="move-server-down" data-index="${idx}" ${isLast ? "disabled" : ""} title="下移">&darr;</button>
+              </div>
+            </td>
             <td>
               <strong>${escapeHtml(srv.name)}</strong><br/>
               <code>${escapeHtml(srv.id)}</code>
@@ -217,6 +242,7 @@
                 <button type="button" class="btn btn-sm btn-secondary" data-action="test-server" data-id="${escapeHtml(srv.id)}">測試 SFTP</button>
                 ${testWlBtnHtml}
                 <button type="button" class="btn btn-sm btn-secondary" data-action="edit-server" data-id="${escapeHtml(srv.id)}">編輯</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-action="copy-server" data-id="${escapeHtml(srv.id)}">複製</button>
                 <button type="button" class="btn btn-sm btn-danger" data-action="delete-server" data-id="${escapeHtml(srv.id)}">刪除</button>
               </div>
             </td>
@@ -226,7 +252,36 @@
       .join("");
   }
 
+  async function saveReorderedServers(newServerIds) {
+    try {
+      const res = await apiRequest("PUT", "/api/servers/reorder", {
+        serverIds: newServerIds,
+      });
+      state.servers = res.servers || [];
+      renderServersTable();
+      renderProfileServerSelect();
+      renderProfilesTable();
+      renderDeployQuickList();
+      showToast("已更新並保存 Server 排序！");
+    } catch (err) {
+      showToast("更新 Server 排序失敗：" + err.message, true);
+      await loadAllData();
+    }
+  }
+
+  function moveServerByOffset(index, offset) {
+    const targetIdx = index + offset;
+    if (targetIdx < 0 || targetIdx >= state.servers.length) return;
+    const ids = state.servers.map((s) => s.id);
+    const tmp = ids[index];
+    ids[index] = ids[targetIdx];
+    ids[targetIdx] = tmp;
+    saveReorderedServers(ids);
+  }
+
   function resetServerForm() {
+    state.copyFromServerId = null;
+    document.getElementById("server-copy-banner").classList.add("hidden");
     document.getElementById("server-id-input").value = "";
     document.getElementById("server-name-input").value = "";
     document.getElementById("server-host-input").value = "";
@@ -250,6 +305,9 @@
   function editServerForm(serverId) {
     const srv = state.servers.find((s) => s.id === serverId);
     if (!srv) return;
+    state.copyFromServerId = null;
+    document.getElementById("server-copy-banner").classList.add("hidden");
+
     const wl = srv.weblogic || {};
     document.getElementById("server-id-input").value = srv.id;
     document.getElementById("server-name-input").value = srv.name;
@@ -277,6 +335,48 @@
       document.getElementById("server-wl-password-hint").textContent =
         "填寫 Admin Server URL 時，WebLogic 帳號與密碼為必填。";
     }
+    document.getElementById("server-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function copyServerToDraft(serverId) {
+    const srv = state.servers.find((s) => s.id === serverId);
+    if (!srv) return;
+    state.copyFromServerId = srv.id;
+
+    const wl = srv.weblogic || {};
+    document.getElementById("server-id-input").value = "";
+    document.getElementById("server-name-input").value = `${srv.name} (複製)`;
+    document.getElementById("server-host-input").value = srv.host;
+    document.getElementById("server-port-input").value = srv.port;
+    document.getElementById("server-username-input").value = srv.username;
+    document.getElementById("server-password-input").value = "";
+    document.getElementById("server-wl-url-input").value = wl.adminUrl || "";
+    document.getElementById("server-wl-ver-input").value = wl.restVersion || "12.2.1.3.0";
+    document.getElementById("server-wl-user-input").value = wl.username || "";
+    document.getElementById("server-wl-password-input").value = "";
+
+    document.getElementById("server-form-title").textContent = `複製新增 Server（來源：${srv.name}）`;
+    document.getElementById("server-copy-banner").classList.remove("hidden");
+    document.getElementById("server-copy-banner-text").textContent =
+      `已帶入「${srv.name}」的連線設定。若不變更密碼，保持密碼欄空白並點擊「保存 Server 設定」，後端將自動安全沿用來源密碼。`;
+
+    document.getElementById("server-password-req").classList.add("hidden");
+    document.getElementById("server-password-input").placeholder = "留空自動沿用來源 Server 密碼；輸入新值則使用新密碼";
+    document.getElementById("server-password-hint").textContent =
+      "複製草稿模式：留空將自動沿用來源 Server 的 SFTP 密碼。";
+
+    if (wl.hasPassword) {
+      document.getElementById("server-wl-password-input").placeholder = "留空自動沿用來源 WebLogic 密碼；輸入新值則替換";
+      document.getElementById("server-wl-password-hint").textContent =
+        "複製草稿模式：留空將自動沿用來源 Server 的 WebLogic 密碼。";
+    } else {
+      document.getElementById("server-wl-password-input").placeholder = "輸入 WebLogic 密碼（Base64 保存）";
+      document.getElementById("server-wl-password-hint").textContent =
+        "填寫 Admin Server URL 時，WebLogic 帳號與密碼為必填。";
+    }
+
+    document.getElementById("server-name-input").focus();
+    showToast(`已將「${srv.name}」帶入右側複製草稿，確認後請按保存！`);
   }
 
   async function handleServerFormSubmit(e) {
@@ -286,7 +386,6 @@
     const host = document.getElementById("server-host-input").value.trim();
     const portStr = document.getElementById("server-port-input").value.trim();
     const username = document.getElementById("server-username-input").value.trim();
-    // 注意：依 SPEC 8.2 密碼不得自動去除前後空白
     const passwordRaw = document.getElementById("server-password-input").value;
 
     const wlUrl = document.getElementById("server-wl-url-input").value.trim();
@@ -313,7 +412,14 @@
     };
 
     if (!id) {
-      payload.password = passwordRaw;
+      if (state.copyFromServerId) {
+        payload.copyFromServerId = state.copyFromServerId;
+        if (passwordRaw.length > 0) {
+          payload.password = passwordRaw;
+        }
+      } else {
+        payload.password = passwordRaw;
+      }
     } else if (passwordRaw.length > 0) {
       payload.password = passwordRaw;
     }
@@ -321,7 +427,7 @@
     try {
       if (!id) {
         await apiRequest("POST", "/api/servers", payload);
-        showToast("新增 Server 成功！");
+        showToast(state.copyFromServerId ? "複製新增 Server 成功！" : "新增 Server 成功！");
       } else {
         await apiRequest("PUT", `/api/servers/${encodeURIComponent(id)}`, payload);
         showToast("修改 Server 設定成功！");
@@ -378,7 +484,10 @@
     try {
       await apiRequest("DELETE", `/api/servers/${encodeURIComponent(serverId)}`);
       showToast("已刪除 Server。");
-      if (document.getElementById("server-id-input").value === serverId) {
+      if (
+        document.getElementById("server-id-input").value === serverId ||
+        state.copyFromServerId === serverId
+      ) {
         resetServerForm();
       }
       await loadAllData();
@@ -387,7 +496,66 @@
     }
   }
 
-  // -------------------- 佈署設定管理 (SPEC 11.2 & v1.1.0 第 6 章) --------------------
+  // -------------------- 佈署設定管理 (雙模式 + {ap} 範本 + 複製 + 排序) --------------------
+
+  function getSelectedProfileMode() {
+    const checked = document.querySelector('input[name="profile-mode-radio"]:checked');
+    return checked ? checked.value : "standard";
+  }
+
+  function setSelectedProfileMode(mode) {
+    const targetVal = mode === "weblogic" ? "weblogic" : "standard";
+    const radio = document.querySelector(`input[name="profile-mode-radio"][value="${targetVal}"]`);
+    if (radio) radio.checked = true;
+    updateProfileModeVisibility();
+  }
+
+  function updateProfileModeVisibility() {
+    const mode = getSelectedProfileMode();
+    document
+      .getElementById("profile-standard-section")
+      .classList.toggle("hidden", mode !== "standard");
+    document
+      .getElementById("profile-weblogic-section")
+      .classList.toggle("hidden", mode !== "weblogic");
+  }
+
+  function handleProfileModeChange() {
+    const mode = getSelectedProfileMode();
+    if (mode === "weblogic") {
+      syncFileDraftsFromInputs();
+      const wlLocalInput = document.getElementById("profile-wl-local-path");
+      if (!wlLocalInput.value.trim() && state.fileDrafts.length > 0 && state.fileDrafts[0].localPath) {
+        wlLocalInput.value = state.fileDrafts[0].localPath;
+      }
+      if (
+        state.apDrafts.length === 1 &&
+        !state.apDrafts[0].apCode &&
+        !state.apDrafts[0].remotePath &&
+        state.fileDrafts.length > 0 &&
+        state.fileDrafts[0].remotePath
+      ) {
+        state.apDrafts[0].remotePath = state.fileDrafts[0].remotePath;
+        renderApTargetsDrafts();
+      }
+    } else {
+      syncApDraftsFromInputs();
+      const wlLocal = document.getElementById("profile-wl-local-path").value.trim();
+      if (
+        state.fileDrafts.length === 1 &&
+        !state.fileDrafts[0].localPath &&
+        !state.fileDrafts[0].remotePath &&
+        wlLocal
+      ) {
+        state.fileDrafts[0].localPath = wlLocal;
+        if (state.apDrafts.length > 0 && state.apDrafts[0].remotePath) {
+          state.fileDrafts[0].remotePath = state.apDrafts[0].remotePath;
+        }
+        renderFileMappingsDrafts();
+      }
+    }
+    updateProfileModeVisibility();
+  }
 
   function renderProfileServerSelect() {
     const sel = document.getElementById("profile-server-select");
@@ -433,15 +601,9 @@
     `;
   }
 
-  function toggleProfileWeblogicFields() {
-    const enabled = document.getElementById("profile-wl-enabled").checked;
-    const fieldsEl = document.getElementById("profile-wl-fields");
-    if (fieldsEl) {
-      fieldsEl.classList.toggle("hidden", !enabled);
-    }
-  }
+  // --- Standard 模式：檔案對應草稿 ---
 
-  function syncDraftsFromInputs() {
+  function syncFileDraftsFromInputs() {
     const container = document.getElementById("file-mappings-container");
     if (!container) return;
     const rows = container.querySelectorAll(".file-mapping-row");
@@ -478,11 +640,11 @@
             <div class="file-mapping-inputs">
               <div>
                 <label style="font-size:12px;">本機檔案絕對路徑 (localPath)</label>
-                <input type="text" class="input-local-path" value="${escapeHtml(item.localPath)}" placeholder="例如：C:\\Build\\App.ear" />
+                <input type="text" class="input-local-path" value="${escapeHtml(item.localPath)}" placeholder="例如：C:\\Build\\App.jar" />
               </div>
               <div>
                 <label style="font-size:12px;">遠端目標絕對路徑 (remotePath)</label>
-                <input type="text" class="input-remote-path" value="${escapeHtml(item.remotePath)}" placeholder="例如：/opt/app/App.ear" />
+                <input type="text" class="input-remote-path" value="${escapeHtml(item.remotePath)}" placeholder="例如：/opt/app/App.jar" />
               </div>
             </div>
           </div>
@@ -491,87 +653,324 @@
       .join("");
   }
 
+  // --- WebLogic 多 AP 模式：apTargets 草稿與 {ap} 產生器 ---
+
+  function syncApDraftsFromInputs() {
+    const container = document.getElementById("ap-targets-container");
+    if (!container) return;
+    const rows = container.querySelectorAll(".ap-target-row");
+    rows.forEach((row, idx) => {
+      if (state.apDrafts[idx]) {
+        state.apDrafts[idx].apCode = row.querySelector(".input-ap-code").value;
+        state.apDrafts[idx].appName = row.querySelector(".input-ap-appname").value;
+        state.apDrafts[idx].targets = row.querySelector(".input-ap-targets").value;
+        state.apDrafts[idx].remotePath = row.querySelector(".input-ap-remotepath").value;
+      }
+    });
+  }
+
+  function renderApTargetsDrafts() {
+    const container = document.getElementById("ap-targets-container");
+    if (!container) return;
+
+    if (state.apDrafts.length === 0) {
+      state.apDrafts.push({ id: "", apCode: "", remotePath: "", appName: "", targets: "" });
+    }
+
+    const redeployOn = document.getElementById("profile-wl-redeploy-enabled").checked;
+    const appNameReqMark = redeployOn ? `<span class="req">*</span>` : `<span class="text-muted">（選填）</span>`;
+
+    container.innerHTML = state.apDrafts
+      .map((item, idx) => {
+        const isFirst = idx === 0;
+        const isLast = idx === state.apDrafts.length - 1;
+        return `
+          <div class="ap-target-row" data-drag-scope="apDrafts" data-index="${idx}">
+            <div class="file-mapping-header">
+              <div style="display:flex; align-items:center; gap:6px;">
+                <span class="drag-handle ap-drag-handle" title="按住拖曳調整 AP 順序">⠿</span>
+                <span><strong>AP #${idx + 1}</strong> ${item.id ? `<code>${escapeHtml(item.id)}</code>` : "(新 AP 目標)"}</span>
+              </div>
+              <div style="display:flex; gap:4px;">
+                <button type="button" class="btn btn-sm btn-secondary" data-ap-action="up" data-index="${idx}" ${isFirst ? "disabled" : ""} title="上移順序">&uarr; 上移</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-ap-action="down" data-index="${idx}" ${isLast ? "disabled" : ""} title="下移順序">&darr; 下移</button>
+                <button type="button" class="btn btn-sm btn-danger" data-ap-action="remove" data-index="${idx}" ${state.apDrafts.length <= 1 ? "disabled" : ""} title="刪除此 AP">刪除</button>
+              </div>
+            </div>
+            <div class="ap-target-grid-top">
+              <div>
+                <label style="font-size:12px;">AP 代碼 / Port <span class="req">*</span></label>
+                <input type="text" class="input-ap-code" value="${escapeHtml(item.apCode)}" placeholder="如：7011" />
+              </div>
+              <div>
+                <label style="font-size:12px;">WebLogic AP 名稱 (appName) ${appNameReqMark}</label>
+                <input type="text" class="input-ap-appname" value="${escapeHtml(item.appName)}" placeholder="如：PMCForcastSystemEAR_7011" />
+              </div>
+              <div>
+                <label style="font-size:12px;">Targets <span class="text-muted">（選填，留空沿用）</span></label>
+                <input type="text" class="input-ap-targets" value="${escapeHtml(item.targets)}" placeholder="如：AdminServer,Cluster1" />
+              </div>
+            </div>
+            <div>
+              <label style="font-size:12px;">該 AP 遠端目標絕對路徑 (remotePath) <span class="req">*</span></label>
+              <input type="text" class="input-ap-remotepath" value="${escapeHtml(item.remotePath)}" placeholder="如：/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7011.ear/app/PMCForcastSystemEAR_7011.ear" />
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function handleInferApTemplate() {
+    syncApDraftsFromInputs();
+    if (state.apDrafts.length === 0) return;
+    const first = state.apDrafts[0];
+    const code = (first.apCode || "").trim();
+    if (!code) {
+      showToast("請先在第 1 筆 AP 填寫「AP 代碼」（例如 7011），才能自動推導 {ap} 範本。", true);
+      return;
+    }
+    const rPath = (first.remotePath || "").trim();
+    const aName = (first.appName || "").trim();
+
+    if (rPath) {
+      document.getElementById("profile-wl-remote-tpl").value = rPath.split(code).join("{ap}");
+    }
+    if (aName) {
+      document.getElementById("profile-wl-app-tpl").value = aName.split(code).join("{ap}");
+    }
+    showToast(`已根據 AP「${code}」自動推導 {ap} 範本！`);
+  }
+
+  function handleGenerateApTargets() {
+    syncApDraftsFromInputs();
+    const remoteTpl = document.getElementById("profile-wl-remote-tpl").value.trim();
+    const appTpl = document.getElementById("profile-wl-app-tpl").value.trim();
+    const rawBatch = document.getElementById("profile-wl-batch-codes").value.trim();
+
+    if (!rawBatch) {
+      showToast("請先輸入要批次產生的 AP 代碼（例如：7011, 7013, 7015）。", true);
+      return;
+    }
+    if (!remoteTpl && !appTpl) {
+      showToast("請先填寫「遠端路徑範本」或「AP 名稱範本」（使用 {ap} 代表 AP 代碼）。", true);
+      return;
+    }
+
+    const codes = [];
+    rawBatch.split(/[,;\s]+/).forEach((token) => {
+      const c = token.trim();
+      if (c && !codes.includes(c)) {
+        codes.push(c);
+      }
+    });
+
+    if (codes.length === 0) {
+      showToast("未解析出有效的 AP 代碼。", true);
+      return;
+    }
+
+    // 移除空白預設佔位列
+    state.apDrafts = state.apDrafts.filter(
+      (item) =>
+        (item.apCode && item.apCode.trim()) ||
+        (item.remotePath && item.remotePath.trim()) ||
+        (item.appName && item.appName.trim())
+    );
+
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    codes.forEach((code) => {
+      const generatedRemote = remoteTpl ? remoteTpl.split("{ap}").join(code) : "";
+      const generatedApp = appTpl ? appTpl.split("{ap}").join(code) : "";
+
+      const existing = state.apDrafts.find((item) => (item.apCode || "").trim() === code);
+      if (existing) {
+        if (generatedRemote) existing.remotePath = generatedRemote;
+        if (generatedApp) existing.appName = generatedApp;
+        updatedCount += 1;
+      } else {
+        state.apDrafts.push({
+          id: "",
+          apCode: code,
+          remotePath: generatedRemote,
+          appName: generatedApp,
+          targets: "",
+        });
+        addedCount += 1;
+      }
+    });
+
+    document.getElementById("profile-wl-batch-codes").value = "";
+    renderApTargetsDrafts();
+    showToast(`已依範本處理完成（新增 ${addedCount} 筆、更新 ${updatedCount} 筆 AP）！`);
+  }
+
   function resetProfileForm() {
+    document.getElementById("profile-copy-banner").classList.add("hidden");
     document.getElementById("profile-id-input").value = "";
     document.getElementById("profile-name-input").value = "";
     document.getElementById("profile-server-select").value = "";
     document.getElementById("profile-form-title").textContent = "新增佈署設定";
-    document.getElementById("profile-wl-enabled").checked = false;
-    document.getElementById("profile-wl-app").value = "";
-    document.getElementById("profile-wl-targets").value = "";
+
+    document.getElementById("profile-wl-local-path").value = "";
+    document.getElementById("profile-wl-redeploy-enabled").checked = true;
+    document.getElementById("profile-wl-remote-tpl").value = "";
+    document.getElementById("profile-wl-app-tpl").value = "";
+    document.getElementById("profile-wl-batch-codes").value = "";
     document.getElementById("profile-wl-timeout").value = "300";
     document.getElementById("profile-wl-path").value = DEFAULT_WL_PATH;
     document.getElementById("profile-wl-body").value = "";
-    toggleProfileWeblogicFields();
 
     state.fileDrafts = [{ id: "", localPath: "", remotePath: "" }];
+    state.apDrafts = [{ id: "", apCode: "", remotePath: "", appName: "", targets: "" }];
+
+    setSelectedProfileMode("standard");
     updateSelectedServerPreview();
     renderFileMappingsDrafts();
+    renderApTargetsDrafts();
+  }
+
+  function populateProfileFormFromObject(prof, isCopyDraft) {
+    document.getElementById("profile-id-input").value = isCopyDraft ? "" : prof.id;
+    document.getElementById("profile-name-input").value = isCopyDraft
+      ? `${prof.name} (複製)`
+      : prof.name;
+    document.getElementById("profile-server-select").value = prof.serverId;
+
+    if (isCopyDraft) {
+      document.getElementById("profile-form-title").textContent = `複製新增佈署設定（來源：${prof.name}）`;
+      document.getElementById("profile-copy-banner").classList.remove("hidden");
+      document.getElementById("profile-copy-banner-text").textContent =
+        `已帶入「${prof.name}」的完整設定內容，確認或修改後點擊「保存佈署設定」即可正式建立新設定。`;
+    } else {
+      document.getElementById("profile-form-title").textContent = `修改佈署設定 (${prof.id})`;
+      document.getElementById("profile-copy-banner").classList.add("hidden");
+    }
+
+    const mode = prof.mode === "weblogic" ? "weblogic" : "standard";
+    if (mode === "weblogic") {
+      const wl = prof.weblogic || {};
+      document.getElementById("profile-wl-local-path").value = wl.localPath || "";
+      document.getElementById("profile-wl-redeploy-enabled").checked =
+        wl.redeployEnabled !== undefined ? Boolean(wl.redeployEnabled) : true;
+      document.getElementById("profile-wl-remote-tpl").value = wl.remotePathTemplate || "";
+      document.getElementById("profile-wl-app-tpl").value = wl.appNameTemplate || "";
+      document.getElementById("profile-wl-batch-codes").value = "";
+      document.getElementById("profile-wl-timeout").value = String(wl.timeoutSeconds || 300);
+      document.getElementById("profile-wl-path").value = wl.redeployPath || DEFAULT_WL_PATH;
+      document.getElementById("profile-wl-body").value = wl.requestBodyJson || "";
+
+      state.apDrafts = (wl.apTargets || []).map((ap) => ({
+        id: isCopyDraft ? "" : ap.id || "",
+        apCode: ap.apCode || "",
+        remotePath: ap.remotePath || "",
+        appName: ap.appName || "",
+        targets: ap.targets || "",
+      }));
+      state.fileDrafts = [{ id: "", localPath: wl.localPath || "", remotePath: "" }];
+    } else {
+      state.fileDrafts = (prof.files || []).map((f) => ({
+        id: isCopyDraft ? "" : f.id || "",
+        localPath: f.localPath || "",
+        remotePath: f.remotePath || "",
+      }));
+      state.apDrafts = [{ id: "", apCode: "", remotePath: "", appName: "", targets: "" }];
+      document.getElementById("profile-wl-local-path").value = "";
+      document.getElementById("profile-wl-redeploy-enabled").checked = true;
+      document.getElementById("profile-wl-remote-tpl").value = "";
+      document.getElementById("profile-wl-app-tpl").value = "";
+      document.getElementById("profile-wl-batch-codes").value = "";
+      document.getElementById("profile-wl-timeout").value = "300";
+      document.getElementById("profile-wl-path").value = DEFAULT_WL_PATH;
+      document.getElementById("profile-wl-body").value = "";
+    }
+
+    setSelectedProfileMode(mode);
+    updateSelectedServerPreview();
+    renderFileMappingsDrafts();
+    renderApTargetsDrafts();
   }
 
   function editProfileForm(profileId) {
     const prof = state.profiles.find((p) => p.id === profileId);
     if (!prof) return;
-    const wl = prof.weblogicRedeploy || {};
-    document.getElementById("profile-id-input").value = prof.id;
-    document.getElementById("profile-name-input").value = prof.name;
-    document.getElementById("profile-server-select").value = prof.serverId;
-    document.getElementById("profile-form-title").textContent = `修改佈署設定 (${prof.id})`;
+    populateProfileFormFromObject(prof, false);
+    document.getElementById("profile-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
 
-    document.getElementById("profile-wl-enabled").checked = Boolean(wl.enabled);
-    document.getElementById("profile-wl-app").value = wl.appName || "";
-    document.getElementById("profile-wl-targets").value = wl.targets || "";
-    document.getElementById("profile-wl-timeout").value = String(wl.timeoutSeconds || 300);
-    document.getElementById("profile-wl-path").value = wl.redeployPath || DEFAULT_WL_PATH;
-    document.getElementById("profile-wl-body").value = wl.requestBodyJson || "";
-    toggleProfileWeblogicFields();
-
-    state.fileDrafts = (prof.files || []).map((f) => ({
-      id: f.id || "",
-      localPath: f.localPath || "",
-      remotePath: f.remotePath || "",
-    }));
-    updateSelectedServerPreview();
-    renderFileMappingsDrafts();
+  function copyProfileToDraft(profileId) {
+    const prof = state.profiles.find((p) => p.id === profileId);
+    if (!prof) return;
+    populateProfileFormFromObject(prof, true);
+    document.getElementById("profile-name-input").focus();
+    showToast(`已將「${prof.name}」帶入右側複製草稿，確認後請按保存！`);
   }
 
   async function handleProfileFormSubmit(e) {
     e.preventDefault();
-    syncDraftsFromInputs();
-
     const id = document.getElementById("profile-id-input").value.trim();
     const name = document.getElementById("profile-name-input").value.trim();
     const serverId = document.getElementById("profile-server-select").value.trim();
+    const mode = getSelectedProfileMode();
 
-    const files = state.fileDrafts.map((f) => {
-      const obj = {
-        localPath: (f.localPath || "").trim(),
-        remotePath: (f.remotePath || "").trim(),
+    let payload = null;
+
+    if (mode === "weblogic") {
+      syncApDraftsFromInputs();
+      const localPath = document.getElementById("profile-wl-local-path").value.trim();
+      const redeployEnabled = document.getElementById("profile-wl-redeploy-enabled").checked;
+      const remotePathTemplate = document.getElementById("profile-wl-remote-tpl").value.trim();
+      const appNameTemplate = document.getElementById("profile-wl-app-tpl").value.trim();
+      const timeoutStr = document.getElementById("profile-wl-timeout").value.trim();
+      const redeployPath = document.getElementById("profile-wl-path").value.trim() || DEFAULT_WL_PATH;
+      const requestBodyJson = document.getElementById("profile-wl-body").value.trim();
+
+      const apTargets = state.apDrafts.map((ap) => {
+        const obj = {
+          apCode: (ap.apCode || "").trim(),
+          remotePath: (ap.remotePath || "").trim(),
+          appName: (ap.appName || "").trim(),
+          targets: (ap.targets || "").trim(),
+        };
+        if (ap.id) obj.id = ap.id;
+        return obj;
+      });
+
+      payload = {
+        name,
+        mode: "weblogic",
+        serverId,
+        weblogic: {
+          localPath,
+          redeployEnabled,
+          remotePathTemplate,
+          appNameTemplate,
+          timeoutSeconds: timeoutStr ? Number(timeoutStr) : 300,
+          redeployPath,
+          requestBodyJson,
+          apTargets,
+        },
       };
-      if (f.id) obj.id = f.id;
-      return obj;
-    });
+    } else {
+      syncFileDraftsFromInputs();
+      const files = state.fileDrafts.map((f) => {
+        const obj = {
+          localPath: (f.localPath || "").trim(),
+          remotePath: (f.remotePath || "").trim(),
+        };
+        if (f.id) obj.id = f.id;
+        return obj;
+      });
 
-    const wlEnabled = document.getElementById("profile-wl-enabled").checked;
-    const wlApp = document.getElementById("profile-wl-app").value.trim();
-    const wlTargets = document.getElementById("profile-wl-targets").value.trim();
-    const wlTimeoutStr = document.getElementById("profile-wl-timeout").value.trim();
-    const wlPath = document.getElementById("profile-wl-path").value.trim() || DEFAULT_WL_PATH;
-    const wlBody = document.getElementById("profile-wl-body").value.trim();
-
-    const payload = {
-      name,
-      serverId,
-      files,
-      weblogicRedeploy: {
-        enabled: wlEnabled,
-        appName: wlApp,
-        targets: wlTargets,
-        timeoutSeconds: wlTimeoutStr ? Number(wlTimeoutStr) : 300,
-        redeployPath: wlPath,
-        requestBodyJson: wlBody,
-      },
-    };
+      payload = {
+        name,
+        mode: "standard",
+        serverId,
+        files,
+      };
+    }
 
     try {
       if (!id) {
@@ -586,6 +985,31 @@
     } catch (err) {
       showToast(err.message, true);
     }
+  }
+
+  async function saveReorderedProfiles(newProfileIds) {
+    try {
+      const res = await apiRequest("PUT", "/api/profiles/reorder", {
+        profileIds: newProfileIds,
+      });
+      state.profiles = res.deploymentProfiles || [];
+      renderProfilesTable();
+      renderDeployQuickList();
+      showToast("已更新並保存佈署設定排序！");
+    } catch (err) {
+      showToast("更新佈署設定排序失敗：" + err.message, true);
+      await loadAllData();
+    }
+  }
+
+  function moveProfileByOffset(index, offset) {
+    const targetIdx = index + offset;
+    if (targetIdx < 0 || targetIdx >= state.profiles.length) return;
+    const ids = state.profiles.map((p) => p.id);
+    const tmp = ids[index];
+    ids[index] = ids[targetIdx];
+    ids[targetIdx] = tmp;
+    saveReorderedProfiles(ids);
   }
 
   async function handleDeleteProfile(profileId) {
@@ -616,29 +1040,60 @@
     }
 
     tbody.innerHTML = state.profiles
-      .map((prof) => {
+      .map((prof, idx) => {
+        const isFirst = idx === 0;
+        const isLast = idx === state.profiles.length - 1;
         const srv = state.servers.find((s) => s.id === prof.serverId);
         const srvHtml = srv
-          ? `<strong>${escapeHtml(srv.name)}</strong><br/><code>${escapeHtml(srv.host)}:${escapeHtml(srv.port)}</code>`
+          ? `<strong>${escapeHtml(srv.name)}</strong> <code style="font-size:11.5px;">${escapeHtml(srv.host)}:${escapeHtml(srv.port)}</code>`
           : `<span class="text-danger">未知 Server (${escapeHtml(prof.serverId)})</span>`;
 
-        const wl = prof.weblogicRedeploy || {};
-        const wlHtml = wl.enabled
-          ? `<div style="margin-top:4px;"><span class="status-pill status-running">WL Redeploy: ${escapeHtml(wl.appName)}</span></div>`
-          : "";
+        let modeSummaryHtml = "";
+        let targetDetailHtml = "";
+
+        if (prof.mode === "weblogic") {
+          const wl = prof.weblogic || {};
+          const aps = wl.apTargets || [];
+          const redeployPill = wl.redeployEnabled
+            ? `<span class="status-pill status-running">自動 Redeploy</span>`
+            : `<span class="status-pill status-neutral">僅上傳 SFTP</span>`;
+          modeSummaryHtml = `<div style="margin-top:4px;"><span class="status-pill status-succeeded">WebLogic 多 AP (${aps.length})</span> ${redeployPill}</div>`;
+
+          const apTagsHtml = aps
+            .map((ap) => `<span class="ap-tag-static">${escapeHtml(ap.apCode)}</span>`)
+            .join("");
+          targetDetailHtml = `
+            <div style="margin-top:4px; font-size:12px;" class="text-muted" title="${escapeHtml(wl.localPath || "")}">
+              來源檔：<code>${escapeHtml(basenameOfWindowsPath(wl.localPath))}</code>
+            </div>
+            <div style="margin-top:3px;">${apTagsHtml}</div>
+          `;
+        } else {
+          const fileCount = (prof.files || []).length;
+          modeSummaryHtml = `<div style="margin-top:4px;"><span class="status-pill status-neutral">一般檔案上傳 (${fileCount} 筆)</span></div>`;
+          targetDetailHtml = `<div style="margin-top:4px; font-size:12px;" class="text-muted">共 <strong>${fileCount}</strong> 筆檔案對應</div>`;
+        }
 
         return `
-          <tr>
+          <tr class="sortable-row" draggable="true" data-drag-scope="profiles" data-index="${idx}">
+            <td>
+              <div class="order-controls">
+                <span class="drag-handle" title="按住滑鼠拖曳排序">⠿</span>
+                <button type="button" class="btn btn-xs btn-secondary" data-action="move-profile-up" data-index="${idx}" ${isFirst ? "disabled" : ""} title="上移">&uarr;</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-action="move-profile-down" data-index="${idx}" ${isLast ? "disabled" : ""} title="下移">&darr;</button>
+              </div>
+            </td>
             <td>
               <strong>${escapeHtml(prof.name)}</strong><br/>
               <code>${escapeHtml(prof.id)}</code>
+              ${modeSummaryHtml}
             </td>
-            <td>${srvHtml}${wlHtml}</td>
-            <td><strong>${(prof.files || []).length}</strong> 筆</td>
+            <td>${srvHtml}${targetDetailHtml}</td>
             <td>
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
                 <button type="button" class="btn btn-sm btn-primary" data-action="prepare-deploy" data-id="${escapeHtml(prof.id)}">佈署</button>
                 <button type="button" class="btn btn-sm btn-secondary" data-action="edit-profile" data-id="${escapeHtml(prof.id)}">編輯</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-action="copy-profile" data-id="${escapeHtml(prof.id)}">複製</button>
                 <button type="button" class="btn btn-sm btn-danger" data-action="delete-profile" data-id="${escapeHtml(prof.id)}">刪除</button>
               </div>
             </td>
@@ -662,24 +1117,73 @@
       return;
     }
 
+    const isRunning = Boolean(state.activeJobId);
+
     container.innerHTML = state.profiles
       .map((prof) => {
         const srv = state.servers.find((s) => s.id === prof.serverId);
         const srvText = srv
           ? `${srv.name} (${srv.host}:${srv.port} · ${srv.username})`
           : `未知 Server (${prof.serverId})`;
-        const isRunning = Boolean(state.activeJobId);
-        const wl = prof.weblogicRedeploy || {};
-        const wlBadge = wl.enabled
-          ? ` · <span class="status-pill status-running">上傳後重啟 WL AP: ${escapeHtml(wl.appName)}</span>`
-          : "";
 
+        if (prof.mode === "weblogic") {
+          const wl = prof.weblogic || {};
+          const aps = wl.apTargets || [];
+          const wlBadge = wl.redeployEnabled
+            ? `<span class="status-pill status-running">上傳後自動 Redeploy</span>`
+            : `<span class="status-pill status-neutral">僅上傳 SFTP (不重啟)</span>`;
+
+          const apChipsHtml = aps
+            .map(
+              (ap) => `
+              <button
+                type="button"
+                class="ap-chip-btn"
+                data-action="prepare-deploy-ap"
+                data-id="${escapeHtml(prof.id)}"
+                data-ap-id="${escapeHtml(ap.id)}"
+                ${isRunning ? "disabled title='目前已有佈署工作執行中'" : `title="直接選擇 AP ${escapeHtml(ap.apCode)} 準備佈署"`}
+              >
+                AP: ${escapeHtml(ap.apCode)}
+              </button>
+            `
+            )
+            .join("");
+
+          return `
+            <div class="profile-quick-card">
+              <div style="flex:1; min-width:0;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+                  <h3 style="margin:0;">${escapeHtml(prof.name)}</h3>
+                  ${wlBadge}
+                </div>
+                <div class="text-muted" style="font-size:12px;">
+                  目標 Server：<code>${escapeHtml(srvText)}</code> · 來源檔：<code title="${escapeHtml(wl.localPath || "")}">${escapeHtml(basenameOfWindowsPath(wl.localPath))}</code>
+                </div>
+                <div class="ap-quick-chips">${apChipsHtml}</div>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  data-action="prepare-deploy"
+                  data-id="${escapeHtml(prof.id)}"
+                  ${isRunning ? "disabled title='目前已有佈署工作執行中'" : ""}
+                >
+                  準備佈署
+                </button>
+              </div>
+            </div>
+          `;
+        }
+
+        const fileCount = (prof.files || []).length;
         return `
           <div class="profile-quick-card">
             <div>
               <h3>${escapeHtml(prof.name)}</h3>
               <div class="text-muted" style="font-size:12px;">
-                目標 Server：<code>${escapeHtml(srvText)}</code> · 共 <strong>${(prof.files || []).length}</strong> 筆檔案對應${wlBadge}
+                目標 Server：<code>${escapeHtml(srvText)}</code> · 一般檔案上傳（共 <strong>${fileCount}</strong> 筆）
               </div>
             </div>
             <div>
@@ -699,9 +1203,9 @@
       .join("");
   }
 
-  // -------------------- 確認佈署與觸發工作 (SPEC 11.3, 11.4, v1.1.0 第 7 章) --------------------
+  // -------------------- 確認佈署（單選 AP）與觸發工作 --------------------
 
-  function openConfirmDeployModal(profileId) {
+  function openConfirmDeployModal(profileId, preselectedApId = null) {
     const prof = state.profiles.find((p) => p.id === profileId);
     if (!prof) return;
     const srv = state.servers.find((s) => s.id === prof.serverId);
@@ -711,45 +1215,115 @@
     }
 
     state.pendingConfirmProfileId = prof.id;
+    if (prof.mode === "weblogic") {
+      const aps = (prof.weblogic && prof.weblogic.apTargets) || [];
+      if (aps.length === 0) {
+        showToast("此 WebLogic 設定沒有任何 AP 目標！", true);
+        return;
+      }
+      const matched = preselectedApId ? aps.find((a) => a.id === preselectedApId) : null;
+      state.pendingConfirmApTargetId = matched ? matched.id : aps[0].id;
+    } else {
+      state.pendingConfirmApTargetId = null;
+    }
+
+    renderConfirmDeployModalContent();
+    document.getElementById("confirm-deploy-modal").classList.remove("hidden");
+  }
+
+  function renderConfirmDeployModalContent() {
+    const prof = state.profiles.find((p) => p.id === state.pendingConfirmProfileId);
+    if (!prof) return;
+    const srv = state.servers.find((s) => s.id === prof.serverId);
+    if (!srv) return;
+
     document.getElementById("confirm-profile-name").textContent = prof.name;
     document.getElementById("confirm-server-name").textContent = srv.name;
     document.getElementById("confirm-server-hostport").textContent = `${srv.host}:${srv.port}`;
     document.getElementById("confirm-server-user").textContent = srv.username;
-    document.getElementById("confirm-file-count").textContent = String((prof.files || []).length);
 
-    const wl = prof.weblogicRedeploy || {};
-    const srvWl = srv.weblogic || {};
+    const apSection = document.getElementById("confirm-ap-selector-section");
+    const apRadioGroup = document.getElementById("confirm-ap-radio-group");
     const wlNotice = document.getElementById("confirm-weblogic-notice");
+    const wlSkipNotice = document.getElementById("confirm-weblogic-skip-notice");
     const wlSummary = document.getElementById("confirm-wl-summary");
+    const selectedApSpan = document.getElementById("confirm-selected-ap");
+    const filesTbody = document.getElementById("confirm-files-tbody");
+    const srvWl = srv.weblogic || {};
 
-    if (wl.enabled) {
-      wlNotice.classList.remove("hidden");
-      document.getElementById("confirm-wl-url").textContent = srvWl.adminUrl || "-";
-      document.getElementById("confirm-wl-app").textContent = wl.appName || "-";
-      wlSummary.innerHTML = `<span class="status-pill status-running">啟用 (${escapeHtml(wl.appName)})</span>`;
+    if (prof.mode === "weblogic") {
+      const wl = prof.weblogic || {};
+      const aps = wl.apTargets || [];
+      const currentAp = aps.find((a) => a.id === state.pendingConfirmApTargetId) || aps[0];
+      if (currentAp) {
+        state.pendingConfirmApTargetId = currentAp.id;
+      }
+
+      apSection.classList.remove("hidden");
+      apRadioGroup.innerHTML = aps
+        .map((ap) => {
+          const isSelected = currentAp && ap.id === currentAp.id;
+          return `
+            <label class="ap-radio-pill ${isSelected ? "selected" : ""}" data-select-ap-id="${escapeHtml(ap.id)}">
+              <input type="radio" name="confirm-ap-radio" value="${escapeHtml(ap.id)}" ${isSelected ? "checked" : ""} />
+              <span>AP: ${escapeHtml(ap.apCode)}</span>
+            </label>
+          `;
+        })
+        .join("");
+
+      selectedApSpan.innerHTML = currentAp
+        ? `<span class="status-pill status-running">AP: ${escapeHtml(currentAp.apCode)}</span>`
+        : "-";
+
+      if (wl.redeployEnabled && currentAp) {
+        wlNotice.classList.remove("hidden");
+        wlSkipNotice.classList.add("hidden");
+        document.getElementById("confirm-wl-url").textContent = srvWl.adminUrl || "-";
+        document.getElementById("confirm-wl-app").textContent = currentAp.appName || "-";
+        wlSummary.innerHTML = `<span class="status-pill status-running">啟用 (${escapeHtml(currentAp.appName)})</span>`;
+      } else {
+        wlNotice.classList.add("hidden");
+        wlSkipNotice.classList.remove("hidden");
+        wlSummary.textContent = "未啟用（僅 SFTP 上傳）";
+      }
+
+      document.getElementById("confirm-file-count").textContent = "1";
+      filesTbody.innerHTML = currentAp
+        ? `
+          <tr>
+            <td>#1</td>
+            <td><code>${escapeHtml(wl.localPath)}</code></td>
+            <td><code>${escapeHtml(currentAp.remotePath)}</code></td>
+          </tr>
+        `
+        : "";
     } else {
+      apSection.classList.add("hidden");
       wlNotice.classList.add("hidden");
+      wlSkipNotice.classList.add("hidden");
+      selectedApSpan.textContent = "無（一般檔案上傳）";
       wlSummary.textContent = "未啟用";
+
+      const files = prof.files || [];
+      document.getElementById("confirm-file-count").textContent = String(files.length);
+      filesTbody.innerHTML = files
+        .map(
+          (f, i) => `
+          <tr>
+            <td>#${i + 1}</td>
+            <td><code>${escapeHtml(f.localPath)}</code></td>
+            <td><code>${escapeHtml(f.remotePath)}</code></td>
+          </tr>
+        `
+        )
+        .join("");
     }
-
-    const tbody = document.getElementById("confirm-files-tbody");
-    tbody.innerHTML = (prof.files || [])
-      .map(
-        (f, i) => `
-        <tr>
-          <td>#${i + 1}</td>
-          <td><code>${escapeHtml(f.localPath)}</code></td>
-          <td><code>${escapeHtml(f.remotePath)}</code></td>
-        </tr>
-      `
-      )
-      .join("");
-
-    document.getElementById("confirm-deploy-modal").classList.remove("hidden");
   }
 
   function closeConfirmDeployModal() {
     state.pendingConfirmProfileId = null;
+    state.pendingConfirmApTargetId = null;
     document.getElementById("confirm-deploy-modal").classList.add("hidden");
   }
 
@@ -757,10 +1331,15 @@
     const profileId = state.pendingConfirmProfileId;
     if (!profileId) return;
 
+    const reqBody = { profileId };
+    if (state.pendingConfirmApTargetId) {
+      reqBody.apTargetId = state.pendingConfirmApTargetId;
+    }
+
     const btn = document.getElementById("btn-confirm-deploy");
     btn.disabled = true;
     try {
-      const res = await apiRequest("POST", "/api/deployments", { profileId });
+      const res = await apiRequest("POST", "/api/deployments", reqBody);
       closeConfirmDeployModal();
       switchTab("tab-deploy");
       showToast(`已建立佈署工作：${res.jobId}`);
@@ -824,7 +1403,6 @@
     const badgeContainer = document.getElementById("job-panel-status-badge");
     badgeContainer.outerHTML = `<span id="job-panel-status-badge">${getStatusBadgeHtml(job.status)}</span>`;
 
-    // 紀錄寫入失敗警告 (SPEC 14.5 & AC-27)
     const warnEl = document.getElementById("job-record-warning");
     const warnTextEl = document.getElementById("job-record-warning-text");
     if (job.recordWriteFailed) {
@@ -845,7 +1423,9 @@
     const wl = job.weblogicRedeploy || {};
 
     document.getElementById("job-meta-id").textContent = job.jobId || "-";
-    document.getElementById("job-meta-profile").textContent = `${job.profileName || "-"} (${job.profileId || "-"})`;
+    document.getElementById("job-meta-profile").innerHTML =
+      `<strong>${escapeHtml(job.profileName || "-")}</strong> <code>${escapeHtml(job.profileId || "-")}</code>` +
+      formatSelectedApBadgeHtml(job.selectedAp);
     document.getElementById("job-meta-server").textContent = `${srv.name || "-"} (${srv.host || "-"}:${srv.port || "-"} · ${srv.username || "-"})`;
     document.getElementById("job-meta-created").textContent = job.createdAt || "-";
     document.getElementById("job-meta-current-file").textContent = uploadingFile
@@ -887,7 +1467,6 @@
       })
       .join("");
 
-    // WebLogic Redeploy 面板渲染
     const wlSection = document.getElementById("job-weblogic-section");
     if (wl && wl.enabled) {
       wlSection.classList.remove("hidden");
@@ -911,7 +1490,7 @@
     }
   }
 
-  // -------------------- 歷史紀錄查詢 (SPEC 11.5) --------------------
+  // -------------------- 歷史紀錄查詢 --------------------
 
   async function loadHistoryPage(page) {
     try {
@@ -952,7 +1531,9 @@
           <tr>
             <td><code>${escapeHtml(item.jobId)}</code></td>
             <td>
-              <strong>${escapeHtml(item.profileName)}</strong><br/>
+              <div>
+                <strong>${escapeHtml(item.profileName)}</strong>${formatSelectedApBadgeHtml(item.selectedAp)}
+              </div>
               <code>${escapeHtml(item.profileId)}</code>
             </td>
             <td>
@@ -990,7 +1571,7 @@
 
       const srv = job.server || {};
       document.getElementById("history-detail-meta").innerHTML = `
-        <div><span class="meta-label">佈署設定快照：</span><strong>${escapeHtml(job.profileName)}</strong> (<code>${escapeHtml(job.profileId)}</code>)</div>
+        <div><span class="meta-label">佈署設定快照：</span><strong>${escapeHtml(job.profileName)}</strong> (<code>${escapeHtml(job.profileId)}</code>)${formatSelectedApBadgeHtml(job.selectedAp)}</div>
         <div><span class="meta-label">Server 快照：</span><strong>${escapeHtml(srv.name)}</strong> (<code>${escapeHtml(srv.host)}:${escapeHtml(srv.port)}</code> · 帳號 <code>${escapeHtml(srv.username)}</code>)</div>
         <div><span class="meta-label">整體狀態：</span>${getStatusBadgeHtml(job.status)}</div>
         <div><span class="meta-label">建立／開始／結束：</span>${escapeHtml(job.createdAt || "-")} / ${escapeHtml(job.startedAt || "-")} / ${escapeHtml(job.finishedAt || "未正常結束")}</div>
@@ -1048,7 +1629,7 @@
     }
   }
 
-  // -------------------- 設定檔匯出與匯入 (SPEC v1.1.0 第 8 章) --------------------
+  // -------------------- 設定檔匯出與匯入 --------------------
 
   async function handleExportConfig() {
     try {
@@ -1128,7 +1709,7 @@
     }
   }
 
-  // -------------------- 安全退出工具 (SPEC 10.4) --------------------
+  // -------------------- 安全退出工具 --------------------
 
   async function handleShutdownApp() {
     if (!window.confirm("確定要關閉本機 SFTP 檔案上傳工具服務嗎？")) {
@@ -1145,6 +1726,111 @@
     } catch (err) {
       showToast(err.message, true);
     }
+  }
+
+  // -------------------- 滑鼠拖曳排序 (HTML5 Drag & Drop) --------------------
+
+  function setupDragAndDropSorting() {
+    // AP 編輯列僅在按住 .ap-drag-handle 時開啟 draggable，避免干擾輸入框選字
+    const apContainer = document.getElementById("ap-targets-container");
+    apContainer.addEventListener("mousedown", (e) => {
+      const handle = e.target.closest(".ap-drag-handle");
+      if (!handle) return;
+      const row = handle.closest(".ap-target-row");
+      if (row) row.setAttribute("draggable", "true");
+    });
+    apContainer.addEventListener("mouseup", () => {
+      apContainer.querySelectorAll(".ap-target-row[draggable='true']").forEach((r) => {
+        r.removeAttribute("draggable");
+      });
+    });
+
+    document.body.addEventListener("dragstart", (e) => {
+      if (e.target.closest && e.target.closest("button, input, textarea, select")) {
+        e.preventDefault();
+        return;
+      }
+      const itemEl = e.target.closest("[data-drag-scope]");
+      if (!itemEl) return;
+
+      const scope = itemEl.getAttribute("data-drag-scope");
+      const fromIdx = Number(itemEl.getAttribute("data-index"));
+      if (isNaN(fromIdx)) return;
+
+      if (scope === "apDrafts") {
+        syncApDraftsFromInputs();
+      }
+
+      state.dragCtx.scope = scope;
+      state.dragCtx.fromIndex = fromIdx;
+      itemEl.classList.add("dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(fromIdx));
+      }
+    });
+
+    document.body.addEventListener("dragover", (e) => {
+      if (!state.dragCtx.scope) return;
+      const overEl = e.target.closest(`[data-drag-scope="${state.dragCtx.scope}"]`);
+      if (!overEl) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "move";
+      }
+      document.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+      overEl.classList.add("drag-over");
+    });
+
+    document.body.addEventListener("dragleave", (e) => {
+      const overEl = e.target.closest("[data-drag-scope]");
+      if (overEl && !overEl.contains(e.relatedTarget)) {
+        overEl.classList.remove("drag-over");
+      }
+    });
+
+    document.body.addEventListener("drop", (e) => {
+      if (!state.dragCtx.scope) return;
+      const dropEl = e.target.closest(`[data-drag-scope="${state.dragCtx.scope}"]`);
+      document.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+      if (!dropEl) return;
+      e.preventDefault();
+
+      const scope = state.dragCtx.scope;
+      const fromIdx = state.dragCtx.fromIndex;
+      const toIdx = Number(dropEl.getAttribute("data-index"));
+      state.dragCtx.scope = null;
+      state.dragCtx.fromIndex = null;
+
+      if (isNaN(fromIdx) || isNaN(toIdx) || fromIdx === toIdx) return;
+
+      if (scope === "profiles") {
+        const ids = state.profiles.map((p) => p.id);
+        const [moved] = ids.splice(fromIdx, 1);
+        ids.splice(toIdx, 0, moved);
+        saveReorderedProfiles(ids);
+      } else if (scope === "servers") {
+        const ids = state.servers.map((s) => s.id);
+        const [moved] = ids.splice(fromIdx, 1);
+        ids.splice(toIdx, 0, moved);
+        saveReorderedServers(ids);
+      } else if (scope === "apDrafts") {
+        const [moved] = state.apDrafts.splice(fromIdx, 1);
+        state.apDrafts.splice(toIdx, 0, moved);
+        renderApTargetsDrafts();
+      }
+    });
+
+    document.body.addEventListener("dragend", () => {
+      state.dragCtx.scope = null;
+      state.dragCtx.fromIndex = null;
+      document.querySelectorAll(".dragging, .drag-over").forEach((el) => {
+        el.classList.remove("dragging", "drag-over");
+      });
+      apContainer.querySelectorAll(".ap-target-row[draggable='true']").forEach((r) => {
+        r.removeAttribute("draggable");
+      });
+    });
   }
 
   // -------------------- 事件綁定 --------------------
@@ -1166,15 +1852,30 @@
     // Tab 1: 重新整理快速列表
     document.getElementById("btn-refresh-deploy-list").addEventListener("click", loadAllData);
 
-    // Tab 2: 佈署設定表單與檔案對應操作
+    // Tab 2: 佈署設定表單、模式切換與操作
     document.getElementById("btn-new-profile").addEventListener("click", resetProfileForm);
     document.getElementById("btn-reset-profile-form").addEventListener("click", resetProfileForm);
     document.getElementById("profile-server-select").addEventListener("change", updateSelectedServerPreview);
-    document.getElementById("profile-wl-enabled").addEventListener("change", toggleProfileWeblogicFields);
+    document.querySelectorAll('input[name="profile-mode-radio"]').forEach((radio) => {
+      radio.addEventListener("change", handleProfileModeChange);
+    });
+    document.getElementById("profile-wl-redeploy-enabled").addEventListener("change", () => {
+      syncApDraftsFromInputs();
+      renderApTargetsDrafts();
+    });
+    document.getElementById("btn-infer-ap-template").addEventListener("click", handleInferApTemplate);
+    document.getElementById("btn-generate-ap-targets").addEventListener("click", handleGenerateApTargets);
+    document.getElementById("profile-wl-batch-codes").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        handleGenerateApTargets();
+      }
+    });
     document.getElementById("profile-form").addEventListener("submit", handleProfileFormSubmit);
 
+    // Standard 檔案對應按鈕
     document.getElementById("btn-add-file-row").addEventListener("click", () => {
-      syncDraftsFromInputs();
+      syncFileDraftsFromInputs();
       state.fileDrafts.push({ id: "", localPath: "", remotePath: "" });
       renderFileMappingsDrafts();
     });
@@ -1182,7 +1883,7 @@
     document.getElementById("file-mappings-container").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-file-action]");
       if (!btn) return;
-      syncDraftsFromInputs();
+      syncFileDraftsFromInputs();
       const action = btn.getAttribute("data-file-action");
       const idx = Number(btn.getAttribute("data-index"));
       if (action === "up" && idx > 0) {
@@ -1198,6 +1899,35 @@
       } else if (action === "remove" && state.fileDrafts.length > 1) {
         state.fileDrafts.splice(idx, 1);
         renderFileMappingsDrafts();
+      }
+    });
+
+    // WebLogic 多 AP 清單按鈕
+    document.getElementById("btn-add-ap-row").addEventListener("click", () => {
+      syncApDraftsFromInputs();
+      state.apDrafts.push({ id: "", apCode: "", remotePath: "", appName: "", targets: "" });
+      renderApTargetsDrafts();
+    });
+
+    document.getElementById("ap-targets-container").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-ap-action]");
+      if (!btn) return;
+      syncApDraftsFromInputs();
+      const action = btn.getAttribute("data-ap-action");
+      const idx = Number(btn.getAttribute("data-index"));
+      if (action === "up" && idx > 0) {
+        const tmp = state.apDrafts[idx - 1];
+        state.apDrafts[idx - 1] = state.apDrafts[idx];
+        state.apDrafts[idx] = tmp;
+        renderApTargetsDrafts();
+      } else if (action === "down" && idx < state.apDrafts.length - 1) {
+        const tmp = state.apDrafts[idx + 1];
+        state.apDrafts[idx + 1] = state.apDrafts[idx];
+        state.apDrafts[idx] = tmp;
+        renderApTargetsDrafts();
+      } else if (action === "remove" && state.apDrafts.length > 1) {
+        state.apDrafts.splice(idx, 1);
+        renderApTargetsDrafts();
       }
     });
 
@@ -1220,10 +1950,19 @@
       document.getElementById("history-detail-card").classList.add("hidden");
     });
 
-    // 確認佈署 Modal
+    // 確認佈署 Modal 與單選 AP 切換
     document.getElementById("btn-close-confirm-modal").addEventListener("click", closeConfirmDeployModal);
     document.getElementById("btn-cancel-deploy").addEventListener("click", closeConfirmDeployModal);
     document.getElementById("btn-confirm-deploy").addEventListener("click", handleConfirmAndStartDeploy);
+    document.getElementById("confirm-ap-radio-group").addEventListener("click", (e) => {
+      const pill = e.target.closest("[data-select-ap-id]");
+      if (!pill) return;
+      const apId = pill.getAttribute("data-select-ap-id");
+      if (apId && apId !== state.pendingConfirmApTargetId) {
+        state.pendingConfirmApTargetId = apId;
+        renderConfirmDeployModalContent();
+      }
+    });
 
     // 委派表格與卡片動作按鈕
     document.body.addEventListener("click", (e) => {
@@ -1231,6 +1970,7 @@
       if (!btn) return;
       const action = btn.getAttribute("data-action");
       const id = btn.getAttribute("data-id");
+      const idx = Number(btn.getAttribute("data-index"));
 
       if (action === "test-server") {
         handleTestServerConnection(id, btn);
@@ -1238,20 +1978,35 @@
         handleTestWeblogicConnection(id, btn);
       } else if (action === "edit-server") {
         editServerForm(id);
+      } else if (action === "copy-server") {
+        copyServerToDraft(id);
       } else if (action === "delete-server") {
         handleDeleteServer(id);
+      } else if (action === "move-server-up") {
+        moveServerByOffset(idx, -1);
+      } else if (action === "move-server-down") {
+        moveServerByOffset(idx, 1);
       } else if (action === "edit-profile") {
         editProfileForm(id);
+      } else if (action === "copy-profile") {
+        copyProfileToDraft(id);
       } else if (action === "delete-profile") {
         handleDeleteProfile(id);
+      } else if (action === "move-profile-up") {
+        moveProfileByOffset(idx, -1);
+      } else if (action === "move-profile-down") {
+        moveProfileByOffset(idx, 1);
       } else if (action === "prepare-deploy") {
-        openConfirmDeployModal(id);
+        openConfirmDeployModal(id, null);
+      } else if (action === "prepare-deploy-ap") {
+        const apId = btn.getAttribute("data-ap-id");
+        openConfirmDeployModal(id, apId);
       } else if (action === "view-history-job") {
         viewHistoryJobDetail(id);
       }
     });
 
-    // 初始化表單與載入資料
+    setupDragAndDropSorting();
     resetServerForm();
     resetProfileForm();
     loadAllData();

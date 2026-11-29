@@ -179,7 +179,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             def _open_browser_when_ready() -> None:
                 for _ in range(30):
                     if getattr(uv_server, "started", False):
-                        webbrowser.open(url)
+                        webbrowser.open(f"{url}/?v=1.2.0")
                         return
                     time.sleep(0.1)
 

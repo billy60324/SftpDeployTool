@@ -1,4 +1,4 @@
-"""管理 JSON 設定檔的初始化、原子寫入、備份、匯出匯入與記憶體快取 (SPEC v1.1.0)。"""
+"""管理 JSON 設定檔的初始化、原子寫入、備份、複製、排序、匯出匯入與記憶體快取 (SPEC v1.2.0)。"""
 
 from __future__ import annotations
 
@@ -15,13 +15,15 @@ from app.errors import AppError, ErrorCode
 from app.models import (
     CURRENT_SCHEMA_VERSION,
     DEFAULT_WEBLOGIC_REST_VERSION,
+    ProfileMode,
     SUPPORTED_SCHEMA_VERSIONS,
     decode_password_base64,
-    default_profile_weblogic_redeploy_config,
     default_server_weblogic_config,
     encode_password_base64,
+    is_profile_using_weblogic_redeploy,
     is_server_weblogic_configured,
     is_strict_int,
+    normalize_legacy_profile_dict,
     validate_admin_url,
     validate_appsettings_data,
     validate_deployments_file_data,
@@ -29,6 +31,7 @@ from app.models import (
     validate_local_path,
     validate_port,
     validate_profile_record,
+    validate_profile_weblogic_mode_block,
     validate_profile_weblogic_redeploy_record,
     validate_remote_path,
     validate_server_record,
@@ -46,7 +49,7 @@ def atomic_write_json(
     keep_backup: bool = True,
 ) -> None:
     """
-    依 SPEC 5.3 寫入規則保存 JSON：
+    依寫入規則保存 JSON：
     - 使用 UTF-8 編碼。
     - 寫入同目錄暫存檔 (.tmp) -> flush & fsync -> 備份舊檔為 .bak -> 原子替換原檔。
     - 寫入失敗時拋出指定錯誤碼，不默默改存他處。
@@ -68,7 +71,6 @@ def atomic_write_json(
 
         os.replace(tmp_path, target_path)
     except Exception as exc:
-        # 清理可能殘留的 .tmp
         try:
             if tmp_path.exists():
                 tmp_path.unlink()
@@ -82,7 +84,7 @@ def atomic_write_json(
 
 
 def read_json_file(file_path: Path) -> Any:
-    """讀取並解析 UTF-8 JSON 檔案，損毀時拋出 CONFIG_INVALID 並標明檔名 (SPEC 5.2, 10.2)。"""
+    """讀取並解析 UTF-8 JSON 檔案，損毀時拋出 CONFIG_INVALID 並標明檔名。"""
     try:
         raw_text = file_path.read_text(encoding="utf-8")
     except Exception as exc:
@@ -124,10 +126,10 @@ class ConfigStore:
 
     def initialize_and_load(self) -> None:
         """
-        依 SPEC 10.1 啟動流程步驟 2~5：
+        啟動流程：
         - 確認設定及紀錄目錄可讀寫。
         - 建立缺少的設定檔與目錄（既有檔案若損毀不得直接覆蓋）。
-        - 驗證既有設定格式並載入（向下相容 schemaVersion 1 與 2）。
+        - 驗證既有設定格式並載入（向下相容 schemaVersion 1、2 與 3）。
         """
         with self._lock:
             self._verify_directory_permissions()
@@ -154,7 +156,7 @@ class ConfigStore:
             ) from None
 
     def _ensure_default_files_if_missing(self) -> None:
-        """僅在設定檔『不存在』時建立預設檔 (SPEC 5.2)。"""
+        """僅在設定檔『不存在』時建立預設檔。"""
         if not self.appsettings_path.exists():
             atomic_write_json(
                 self.appsettings_path,
@@ -186,7 +188,7 @@ class ConfigStore:
             )
 
     def _load_all_from_disk(self) -> None:
-        """讀取並驗證三個設定檔，任一失敗皆指明檔名並拒絕啟動 (SPEC 10.2)。"""
+        """讀取並驗證三個設定檔，任一失敗皆指明檔名並拒絕啟動。"""
         raw_app = read_json_file(self.appsettings_path)
         try:
             app_cfg = validate_appsettings_data(raw_app)
@@ -247,7 +249,7 @@ class ConfigStore:
 
     def list_servers_public(self) -> list[dict[str, Any]]:
         """
-        回傳不含密碼與 passwordBase64 的 Server 清單 (SPEC 5.3)。
+        回傳不含密碼與 passwordBase64 的 Server 清單。
         同時附帶 hasPassword、weblogic 公開資訊與 referencedBy 供前端顯示。
         """
         with self._lock:
@@ -324,14 +326,15 @@ class ConfigStore:
                 status_code=404,
             )
 
-    # -------------------- Server 異動介面 --------------------
+    # -------------------- Server 異動、複製與排序介面 --------------------
 
     def _parse_server_weblogic_input(
         self,
         wl_input: Any,
         existing_wl: Optional[dict[str, Any]] = None,
+        retain_unused_password_on_empty_url: bool = True,
     ) -> dict[str, Any]:
-        """解析來自 UI/API 的 Server weblogic 輸入（支援原始 password 轉 Base64 或保留既有密碼）。"""
+        """解析來自 UI/API 的 Server weblogic 輸入（支援原始 password 轉 Base64 或保留既有/來源密碼）。"""
         if wl_input is None:
             return copy.deepcopy(existing_wl) if existing_wl else default_server_weblogic_config()
 
@@ -355,10 +358,15 @@ class ConfigStore:
 
         # 若清空 adminUrl，視為停用/清除該 Server 的 WebLogic 設定
         if not admin_url:
+            retained_pw = (
+                existing_wl.get("passwordBase64", "")
+                if (existing_wl and retain_unused_password_on_empty_url)
+                else ""
+            )
             return {
                 "adminUrl": "",
                 "username": username,
-                "passwordBase64": (existing_wl.get("passwordBase64", "") if existing_wl else ""),
+                "passwordBase64": retained_pw,
                 "restVersion": rest_version,
             }
 
@@ -391,11 +399,29 @@ class ConfigStore:
         }
 
     def create_server(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """新增 Server (SPEC 5.2, 5.3)。"""
+        """新增 Server，並支援 copyFromServerId 安全繼承來源 Server 密碼 (SPEC v1.2.0 4.2)。"""
         if not isinstance(payload, dict):
             raise AppError(ErrorCode.CONFIG_INVALID, "請求內容必須為 JSON 物件。", status_code=400)
 
         with self._lock:
+            copy_from_raw = payload.get("copyFromServerId")
+            source_srv: Optional[dict[str, Any]] = None
+            if copy_from_raw is not None and copy_from_raw != "":
+                if not isinstance(copy_from_raw, str) or not copy_from_raw.strip():
+                    raise AppError(
+                        ErrorCode.CONFIG_INVALID,
+                        "copyFromServerId 必須為有效的字串。",
+                        status_code=400,
+                    )
+                copy_from_id = copy_from_raw.strip()
+                source_srv = next((s for s in self._servers if s["id"] == copy_from_id), None)
+                if source_srv is None:
+                    raise AppError(
+                        ErrorCode.SERVER_NOT_FOUND,
+                        f"找不到複製來源的 Server：{copy_from_id}",
+                        status_code=404,
+                    )
+
             name = payload.get("name")
             if not isinstance(name, str) or not name.strip():
                 raise AppError(ErrorCode.CONFIG_INVALID, "Server 名稱 (name) 為必填。", status_code=400)
@@ -410,11 +436,24 @@ class ConfigStore:
             if not isinstance(username, str) or not username.strip():
                 raise AppError(ErrorCode.CONFIG_INVALID, "登入帳號 (username) 為必填。", status_code=400)
 
-            if "password" not in payload or payload.get("password") is None:
-                raise AppError(ErrorCode.CONFIG_INVALID, "新增 Server 時必須提供密碼 (password)。", status_code=400)
+            pw_input = payload.get("password")
+            if source_srv is not None:
+                if pw_input is None or pw_input == "":
+                    password_b64 = source_srv["passwordBase64"]
+                elif isinstance(pw_input, str):
+                    password_b64 = encode_password_base64(pw_input)
+                else:
+                    raise AppError(ErrorCode.CONFIG_INVALID, "密碼必須為字串。", status_code=400)
+            else:
+                if "password" not in payload or pw_input is None:
+                    raise AppError(ErrorCode.CONFIG_INVALID, "新增 Server 時必須提供密碼 (password)。", status_code=400)
+                password_b64 = encode_password_base64(pw_input)
 
-            password_b64 = encode_password_base64(payload.get("password"))
-            weblogic_cfg = self._parse_server_weblogic_input(payload.get("weblogic"), existing_wl=None)
+            weblogic_cfg = self._parse_server_weblogic_input(
+                payload.get("weblogic"),
+                existing_wl=(source_srv.get("weblogic") if source_srv else None),
+                retain_unused_password_on_empty_url=False,
+            )
 
             new_id = f"srv-{uuid.uuid4().hex[:8]}"
             existing_ids = {s["id"] for s in self._servers}
@@ -443,7 +482,7 @@ class ConfigStore:
             return self.get_server_public(new_id)
 
     def update_server(self, server_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """修改 Server (SPEC 5.2, 5.3)。"""
+        """修改 Server。"""
         if not isinstance(payload, dict):
             raise AppError(ErrorCode.CONFIG_INVALID, "請求內容必須為 JSON 物件。", status_code=400)
 
@@ -463,7 +502,6 @@ class ConfigStore:
 
             current = self._servers[target_idx]
 
-            # 若傳入 id 且與路徑不一致，拒絕修改 ID
             if "id" in payload and payload["id"] != server_id:
                 raise AppError(
                     ErrorCode.CONFIG_INVALID,
@@ -500,15 +538,15 @@ class ConfigStore:
             weblogic_cfg = self._parse_server_weblogic_input(
                 payload.get("weblogic"),
                 existing_wl=current.get("weblogic"),
+                retain_unused_password_on_empty_url=True,
             )
 
-            # 檢查是否有啟用 WebLogic Redeploy 的 Profile 引用此 Server，若有則不允許清除此 Server 的 WebLogic 設定
+            # 檢查是否有啟用 WebLogic Redeploy 的 Profile 引用此 Server
             if not is_server_weblogic_configured(weblogic_cfg):
                 wl_profiles = [
                     p["name"]
                     for p in self._profiles
-                    if p["serverId"] == server_id
-                    and (p.get("weblogicRedeploy") or {}).get("enabled") is True
+                    if p["serverId"] == server_id and is_profile_using_weblogic_redeploy(p)
                 ]
                 if wl_profiles:
                     raise AppError(
@@ -540,8 +578,58 @@ class ConfigStore:
             self._servers = updated_servers
             return self.get_server_public(server_id)
 
+    def reorder_servers(self, server_ids: Any) -> list[dict[str, Any]]:
+        """依指定順序重排 Server 清單並保存 (SPEC v1.2.0 4.3)。"""
+        if not isinstance(server_ids, list):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                "serverIds 必須為字串陣列。",
+                status_code=400,
+            )
+
+        cleaned_ids: list[str] = []
+        seen: set[str] = set()
+        for item in server_ids:
+            if not isinstance(item, str) or not item.strip():
+                raise AppError(
+                    ErrorCode.CONFIG_INVALID,
+                    "serverIds 中的每個元素皆必須為非空白字串。",
+                    status_code=400,
+                )
+            cid = item.strip()
+            if cid in seen:
+                raise AppError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"serverIds 包含重複的 Server ID：{cid}",
+                    status_code=400,
+                )
+            seen.add(cid)
+            cleaned_ids.append(cid)
+
+        with self._lock:
+            current_ids = {s["id"] for s in self._servers}
+            if len(cleaned_ids) != len(self._servers) or seen != current_ids:
+                raise AppError(
+                    ErrorCode.CONFIG_INVALID,
+                    "serverIds 必須與目前系統中所有 Server ID 集合完全一致（不得遺漏或包含未知 ID）。",
+                    status_code=400,
+                )
+
+            srv_map = {s["id"]: copy.deepcopy(s) for s in self._servers}
+            reordered = [srv_map[sid] for sid in cleaned_ids]
+
+            atomic_write_json(
+                self.servers_path,
+                {
+                    "schemaVersion": CURRENT_SCHEMA_VERSION,
+                    "servers": reordered,
+                },
+            )
+            self._servers = reordered
+            return self.list_servers_public()
+
     def delete_server(self, server_id: str) -> None:
-        """刪除未被引用的 Server (SPEC 8.5, AC-10)。"""
+        """刪除未被引用的 Server。"""
         with self._lock:
             target_idx: Optional[int] = None
             for idx, s in enumerate(self._servers):
@@ -582,7 +670,7 @@ class ConfigStore:
             )
             self._servers = updated_servers
 
-    # -------------------- 佈署設定 (Profile) 異動介面 --------------------
+    # -------------------- 佈署設定 (Profile) 異動與排序介面 --------------------
 
     def _validate_and_normalize_files_input(
         self,
@@ -636,21 +724,94 @@ class ConfigStore:
             )
         return normalized
 
+    def _build_validated_profile_from_payload(
+        self,
+        payload: dict[str, Any],
+        profile_id: str,
+        target_srv: dict[str, Any],
+        existing_profile: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """將新增或更新 Profile 的請求正規化並完整驗證（同時相容 v1.2.0 雙模式與舊式 payload）。"""
+        normalized_input = normalize_legacy_profile_dict(payload)
+
+        name = normalized_input.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise AppError(ErrorCode.CONFIG_INVALID, "佈署設定名稱 (name) 為必填。", status_code=400)
+
+        mode = normalized_input.get("mode")
+        if not isinstance(mode, str) or mode not in ProfileMode.ALL:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                "佈署設定模式 (mode) 必須為 'standard' 或 'weblogic'。",
+                status_code=400,
+            )
+
+        srv_wl_ok = is_server_weblogic_configured(target_srv.get("weblogic"))
+
+        if mode == ProfileMode.WEBLOGIC:
+            existing_ap_ids: set[str] = set()
+            if existing_profile and existing_profile.get("mode") == ProfileMode.WEBLOGIC:
+                existing_ap_ids = {
+                    ap["id"]
+                    for ap in (existing_profile.get("weblogic") or {}).get("apTargets", [])
+                }
+
+            wl_block = validate_profile_weblogic_mode_block(
+                normalized_input.get("weblogic"),
+                prof_id=profile_id,
+                server_weblogic_configured=srv_wl_ok,
+                allow_auto_ap_id=True,
+                existing_ap_ids=existing_ap_ids,
+            )
+            return {
+                "id": profile_id,
+                "name": name.strip(),
+                "mode": ProfileMode.WEBLOGIC,
+                "serverId": target_srv["id"],
+                "weblogic": wl_block,
+            }
+
+        # mode == ProfileMode.STANDARD
+        existing_file_ids: set[str] = set()
+        if existing_profile and existing_profile.get("mode") == ProfileMode.STANDARD:
+            existing_file_ids = {f["id"] for f in existing_profile.get("files", [])}
+
+        files = self._validate_and_normalize_files_input(
+            normalized_input.get("files"),
+            existing_file_ids=existing_file_ids,
+        )
+
+        prof_std: dict[str, Any] = {
+            "id": profile_id,
+            "name": name.strip(),
+            "mode": ProfileMode.STANDARD,
+            "serverId": target_srv["id"],
+            "files": files,
+        }
+
+        raw_legacy_wl = normalized_input.get("_rawLegacyWeblogic")
+        if raw_legacy_wl is not None:
+            validated_legacy_wl = validate_profile_weblogic_redeploy_record(
+                raw_legacy_wl,
+                prof_id=profile_id,
+                server_weblogic_configured=srv_wl_ok,
+            )
+            if validated_legacy_wl.get("enabled") is True:
+                prof_std["legacyWeblogicRedeploy"] = validated_legacy_wl
+
+        return prof_std
+
     def create_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """新增佈署設定 (SPEC 6.1, 6.2)。"""
+        """新增佈署設定 (SPEC v1.2.0 5.1, 5.2)。"""
         if not isinstance(payload, dict):
             raise AppError(ErrorCode.CONFIG_INVALID, "請求內容必須為 JSON 物件。", status_code=400)
 
         with self._lock:
-            name = payload.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise AppError(ErrorCode.CONFIG_INVALID, "佈署設定名稱 (name) 為必填。", status_code=400)
-
             server_id = payload.get("serverId")
             if not isinstance(server_id, str) or not server_id.strip():
                 raise AppError(ErrorCode.CONFIG_INVALID, "serverId 為必填。", status_code=400)
 
-            target_srv = next((s for s in self._servers if s["id"] == server_id), None)
+            target_srv = next((s for s in self._servers if s["id"] == server_id.strip()), None)
             if target_srv is None:
                 raise AppError(
                     ErrorCode.CONFIG_INVALID,
@@ -658,30 +819,17 @@ class ConfigStore:
                     status_code=400,
                 )
 
-            files = self._validate_and_normalize_files_input(
-                payload.get("files"),
-                existing_file_ids=set(),
-            )
-
             new_id = f"prof-{uuid.uuid4().hex[:8]}"
             existing_ids = {p["id"] for p in self._profiles}
             while new_id in existing_ids:
                 new_id = f"prof-{uuid.uuid4().hex[:8]}"
 
-            srv_wl_ok = is_server_weblogic_configured(target_srv.get("weblogic"))
-            weblogic_redeploy = validate_profile_weblogic_redeploy_record(
-                payload.get("weblogicRedeploy"),
-                prof_id=new_id,
-                server_weblogic_configured=srv_wl_ok,
+            new_profile = self._build_validated_profile_from_payload(
+                payload=payload,
+                profile_id=new_id,
+                target_srv=target_srv,
+                existing_profile=None,
             )
-
-            new_profile = {
-                "id": new_id,
-                "name": name.strip(),
-                "serverId": server_id,
-                "files": files,
-                "weblogicRedeploy": weblogic_redeploy,
-            }
 
             updated_profiles = copy.deepcopy(self._profiles) + [new_profile]
             atomic_write_json(
@@ -695,7 +843,7 @@ class ConfigStore:
             return copy.deepcopy(new_profile)
 
     def update_profile(self, profile_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """修改佈署設定 (SPEC 6.1, 6.2)。"""
+        """修改佈署設定 (SPEC v1.2.0 5.1, 5.2)。"""
         if not isinstance(payload, dict):
             raise AppError(ErrorCode.CONFIG_INVALID, "請求內容必須為 JSON 物件。", status_code=400)
 
@@ -720,15 +868,11 @@ class ConfigStore:
                     status_code=400,
                 )
 
-            name = payload.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise AppError(ErrorCode.CONFIG_INVALID, "佈署設定名稱 (name) 為必填。", status_code=400)
-
             server_id = payload.get("serverId")
             if not isinstance(server_id, str) or not server_id.strip():
                 raise AppError(ErrorCode.CONFIG_INVALID, "serverId 為必填。", status_code=400)
 
-            target_srv = next((s for s in self._servers if s["id"] == server_id), None)
+            target_srv = next((s for s in self._servers if s["id"] == server_id.strip()), None)
             if target_srv is None:
                 raise AppError(
                     ErrorCode.CONFIG_INVALID,
@@ -736,31 +880,12 @@ class ConfigStore:
                     status_code=400,
                 )
 
-            current_file_ids = {f["id"] for f in self._profiles[target_idx]["files"]}
-            files = self._validate_and_normalize_files_input(
-                payload.get("files"),
-                existing_file_ids=current_file_ids,
+            updated_profile = self._build_validated_profile_from_payload(
+                payload=payload,
+                profile_id=profile_id,
+                target_srv=target_srv,
+                existing_profile=self._profiles[target_idx],
             )
-
-            srv_wl_ok = is_server_weblogic_configured(target_srv.get("weblogic"))
-            raw_wl_redeploy = (
-                payload.get("weblogicRedeploy")
-                if "weblogicRedeploy" in payload
-                else self._profiles[target_idx].get("weblogicRedeploy")
-            )
-            weblogic_redeploy = validate_profile_weblogic_redeploy_record(
-                raw_wl_redeploy,
-                prof_id=profile_id,
-                server_weblogic_configured=srv_wl_ok,
-            )
-
-            updated_profile = {
-                "id": profile_id,
-                "name": name.strip(),
-                "serverId": server_id,
-                "files": files,
-                "weblogicRedeploy": weblogic_redeploy,
-            }
 
             updated_profiles = copy.deepcopy(self._profiles)
             updated_profiles[target_idx] = updated_profile
@@ -774,6 +899,56 @@ class ConfigStore:
             )
             self._profiles = updated_profiles
             return copy.deepcopy(updated_profile)
+
+    def reorder_profiles(self, profile_ids: Any) -> list[dict[str, Any]]:
+        """依指定順序重排佈署設定清單並保存 (SPEC v1.2.0 5.4)。"""
+        if not isinstance(profile_ids, list):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                "profileIds 必須為字串陣列。",
+                status_code=400,
+            )
+
+        cleaned_ids: list[str] = []
+        seen: set[str] = set()
+        for item in profile_ids:
+            if not isinstance(item, str) or not item.strip():
+                raise AppError(
+                    ErrorCode.CONFIG_INVALID,
+                    "profileIds 中的每個元素皆必須為非空白字串。",
+                    status_code=400,
+                )
+            cid = item.strip()
+            if cid in seen:
+                raise AppError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"profileIds 包含重複的佈署設定 ID：{cid}",
+                    status_code=400,
+                )
+            seen.add(cid)
+            cleaned_ids.append(cid)
+
+        with self._lock:
+            current_ids = {p["id"] for p in self._profiles}
+            if len(cleaned_ids) != len(self._profiles) or seen != current_ids:
+                raise AppError(
+                    ErrorCode.CONFIG_INVALID,
+                    "profileIds 必須與目前系統中所有佈署設定 ID 集合完全一致（不得遺漏或包含未知 ID）。",
+                    status_code=400,
+                )
+
+            prof_map = {p["id"]: copy.deepcopy(p) for p in self._profiles}
+            reordered = [prof_map[pid] for pid in cleaned_ids]
+
+            atomic_write_json(
+                self.deployments_path,
+                {
+                    "schemaVersion": CURRENT_SCHEMA_VERSION,
+                    "deploymentProfiles": reordered,
+                },
+            )
+            self._profiles = reordered
+            return self.list_profiles()
 
     def delete_profile(self, profile_id: str) -> None:
         """刪除佈署設定。"""
@@ -803,10 +978,10 @@ class ConfigStore:
             )
             self._profiles = updated_profiles
 
-    # -------------------- 設定檔匯出與匯入 (SPEC v1.1.0 第 8 章) --------------------
+    # -------------------- 設定檔匯出與匯入 (SPEC v1.2.0 第 7 章) --------------------
 
     def export_config(self) -> dict[str, Any]:
-        """匯出整合設定檔（包含 servers 與 deploymentProfiles 及 Base64 密碼）。"""
+        """匯出整合設定檔（schemaVersion: 3，包含 servers 與 deploymentProfiles 及 Base64 密碼）。"""
         with self._lock:
             return {
                 "exportType": "SftpDeployToolConfig",
@@ -818,9 +993,9 @@ class ConfigStore:
 
     def import_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
-        匯入整合設定檔 (SPEC v1.1.0 8.2)：
+        匯入整合設定檔 (SPEC v1.2.0 7.2)：
         - 支援 mode: "overwrite"（整批覆蓋）或 "merge"（合併：同 ID 更新、新 ID 新增）。
-        - 支援 schemaVersion 1 與 2 之向下相容匯入。
+        - 支援 schemaVersion 1、2 與 3 之向下相容匯入與自動轉型。
         """
         if not isinstance(payload, dict):
             raise AppError(ErrorCode.CONFIG_INVALID, "匯入請求必須為 JSON 物件。", status_code=400)
@@ -858,7 +1033,6 @@ class ConfigStore:
                 status_code=400,
             )
 
-        # 先驗證匯入檔本身的 servers 是否無重複 ID 且欄位有效
         seen_import_srv_ids: set[str] = set()
         validated_import_servers: list[dict[str, Any]] = []
         for s_item in raw_servers:
@@ -876,7 +1050,6 @@ class ConfigStore:
             if mode == "overwrite":
                 final_servers = validated_import_servers
             else:
-                # merge: 現有同 ID 更新，新 ID 新增
                 merged_srv_map: dict[str, dict[str, Any]] = {
                     s["id"]: copy.deepcopy(s) for s in self._servers
                 }
@@ -894,7 +1067,6 @@ class ConfigStore:
                 if is_server_weblogic_configured(s.get("weblogic"))
             }
 
-            # 驗證匯入的 deploymentProfiles
             seen_import_prof_ids: set[str] = set()
             validated_import_profiles: list[dict[str, Any]] = []
             for p_item in raw_profiles:
@@ -902,6 +1074,7 @@ class ConfigStore:
                     p_item,
                     valid_server_ids=valid_srv_ids,
                     weblogic_configured_server_ids=wl_configured_srv_ids,
+                    allow_auto_sub_ids=True,
                 )
                 if prof["id"] in seen_import_prof_ids:
                     raise AppError(
@@ -925,7 +1098,6 @@ class ConfigStore:
                     merged_prof_map[prof["id"]] = prof
                 final_profiles = [merged_prof_map[pid] for pid in prof_order]
 
-                # 再次確認合併後所有 Profile（包含既有 Profile）引用的 Server 皆有效
                 for prof in final_profiles:
                     validate_profile_record(
                         prof,
@@ -933,7 +1105,6 @@ class ConfigStore:
                         weblogic_configured_server_ids=wl_configured_srv_ids,
                     )
 
-            # 原子寫入 servers.json 與 deployments.json
             atomic_write_json(
                 self.servers_path,
                 {

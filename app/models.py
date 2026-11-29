@@ -1,17 +1,18 @@
-"""定義設定檔模型、驗證規則、向下相容轉換與 API Request/Response 結構 (SPEC v1.1.0)。"""
+"""定義設定檔模型、驗證規則、向下相容轉換與 API Request/Response 結構 (SPEC v1.2.0)。"""
 
 from __future__ import annotations
 
 import base64
 import json
 import re
+import uuid
 from typing import Any, Optional
 
 from app.errors import AppError, ErrorCode
 
 SUPPORTED_SCHEMA_VERSION = 1
-CURRENT_SCHEMA_VERSION = 2
-SUPPORTED_SCHEMA_VERSIONS = {1, 2}
+CURRENT_SCHEMA_VERSION = 3
+SUPPORTED_SCHEMA_VERSIONS = {1, 2, 3}
 
 DEFAULT_WEBLOGIC_REST_VERSION = "12.2.1.3.0"
 DEFAULT_WEBLOGIC_REDEPLOY_PATH = "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy"
@@ -19,6 +20,14 @@ DEFAULT_WEBLOGIC_TIMEOUT_SECONDS = 300
 
 _DRIVE_ABS_RE = re.compile(r"^[a-zA-Z]:[\\/](?:[^\\/]+[\\/])*[^\\/]+$")
 _UNC_ABS_RE = re.compile(r"^\\\\[^\\/?*\"<>|]+\\[^\\/?*\"<>|]+(?:\\[^\\/?*\"<>|]+)+$")
+_LEADING_BRACKET_AP_RE = re.compile(r"^(?:\(|\[)\s*([^)\]\s]+)\s*(?:\)|\])")
+_TRAILING_DIGIT_SUFFIX_RE = re.compile(r"[_-]([A-Za-z0-9]*\d[A-Za-z0-9]*)$")
+
+
+class ProfileMode:
+    STANDARD = "standard"
+    WEBLOGIC = "weblogic"
+    ALL = {STANDARD, WEBLOGIC}
 
 
 def is_strict_int(val: Any) -> bool:
@@ -37,7 +46,7 @@ def default_server_weblogic_config() -> dict[str, Any]:
 
 
 def default_profile_weblogic_redeploy_config() -> dict[str, Any]:
-    """回傳預設未啟用的 Profile WebLogic Redeploy 設定結構（供舊版向下相容與預設初始化使用）。"""
+    """回傳預設未啟用的舊版 WebLogic Redeploy 結構（供邊界向下相容使用）。"""
     return {
         "enabled": False,
         "appName": "",
@@ -59,9 +68,19 @@ def is_server_weblogic_configured(wl: Optional[dict[str, Any]]) -> bool:
     )
 
 
+def is_profile_using_weblogic_redeploy(profile: dict[str, Any]) -> bool:
+    """判斷單筆 Profile 是否啟用了自動 WebLogic Redeploy（涵蓋 weblogic 模式與舊版邊界相容模式）。"""
+    mode = profile.get("mode", ProfileMode.STANDARD)
+    if mode == ProfileMode.WEBLOGIC:
+        wl = profile.get("weblogic")
+        return bool(isinstance(wl, dict) and wl.get("redeployEnabled") is True)
+    legacy_wl = profile.get("legacyWeblogicRedeploy")
+    return bool(isinstance(legacy_wl, dict) and legacy_wl.get("enabled") is True)
+
+
 def encode_password_base64(password: str) -> str:
     """
-    將原始密碼轉為 UTF-8 Base64 字串 (SPEC 8.2, 8.3)。
+    將原始密碼轉為 UTF-8 Base64 字串。
     - 不自動去除前後空白。
     - 不支援空密碼。
     """
@@ -77,7 +96,7 @@ def encode_password_base64(password: str) -> str:
 
 def decode_password_base64(password_b64: Any) -> str:
     """
-    驗證並解碼 passwordBase64 為 UTF-8 原始密碼 (SPEC 8.2, 8.3)。
+    驗證並解碼 passwordBase64 為 UTF-8 原始密碼。
     - Base64 無法解碼或解碼後非有效 UTF-8 或為空字串時，視為設定錯誤。
     """
     if not isinstance(password_b64, str) or not password_b64.strip():
@@ -87,12 +106,10 @@ def decode_password_base64(password_b64: Any) -> str:
             status_code=400,
         )
     try:
-        # validate=True 確保不接受非 Base64 字元，同時檢查長度為 4 的倍數
         padded = password_b64.strip()
         if len(padded) % 4 != 0:
             raise ValueError("Invalid base64 length")
         decoded_bytes = base64.b64decode(padded, validate=True)
-        # 重新編碼比對，防止不合法的 padding
         if base64.b64encode(decoded_bytes).decode("ascii") != padded:
             raise ValueError("Non-canonical base64")
         password = decoded_bytes.decode("utf-8")
@@ -106,14 +123,14 @@ def decode_password_base64(password_b64: Any) -> str:
     if len(password) == 0:
         raise AppError(
             ErrorCode.CONFIG_INVALID,
-            "第一版不支援空密碼登入。",
+            "不支援空密碼登入。",
             status_code=400,
         )
     return password
 
 
 def validate_host(host: Any) -> str:
-    """驗證 Server Hostname 或 IP，不含協定、Port、路徑 (SPEC 8.2)。"""
+    """驗證 Server Hostname 或 IP，不含協定、Port、路徑。"""
     if not isinstance(host, str) or not host.strip():
         raise AppError(
             ErrorCode.CONFIG_INVALID,
@@ -131,7 +148,7 @@ def validate_host(host: Any) -> str:
 
 
 def validate_port(port: Any, field_name: str = "port") -> int:
-    """驗證 Port 範圍 1–65535 (SPEC 7.1, 8.2)。"""
+    """驗證 Port 範圍 1–65535。"""
     if not is_strict_int(port) or port < 1 or port > 65535:
         raise AppError(
             ErrorCode.CONFIG_INVALID,
@@ -171,7 +188,7 @@ def validate_admin_url(url: Any) -> str:
 
 def validate_server_weblogic_record(raw_wl: Any, srv_id: str = "") -> dict[str, Any]:
     """
-    驗證並正規化單筆 Server 的 weblogic 設定區塊 (SPEC v1.1.0 5.2)。
+    驗證並正規化單筆 Server 的 weblogic 設定區塊。
     若為 None 或未提供，自動補齊預設空結構（向下相容 v1.0.0）。
     """
     if raw_wl is None:
@@ -226,7 +243,6 @@ def validate_server_weblogic_record(raw_wl: Any, srv_id: str = "") -> dict[str, 
             )
         decode_password_base64(pw_b64)
     else:
-        # 若未啟用/未填寫 adminUrl，但有殘留 passwordBase64 則仍驗證或允許清空
         if pw_b64:
             decode_password_base64(pw_b64)
 
@@ -243,10 +259,7 @@ def validate_profile_weblogic_redeploy_record(
     prof_id: str = "",
     server_weblogic_configured: bool = True,
 ) -> dict[str, Any]:
-    """
-    驗證並正規化單筆 Profile 的 weblogicRedeploy 設定區塊 (SPEC v1.1.0 6.2)。
-    若為 None 或未提供，自動補齊預設 enabled=False 結構（向下相容 v1.0.0）。
-    """
+    """驗證舊版單一 weblogicRedeploy 區塊（供 v1.1.0 相容轉換與多檔邊界情況使用）。"""
     if raw_wl is None:
         return default_profile_weblogic_redeploy_config()
     if not isinstance(raw_wl, dict):
@@ -344,9 +357,133 @@ def validate_profile_weblogic_redeploy_record(
     }
 
 
+def infer_ap_code_and_templates(
+    profile_name: str,
+    remote_path: str,
+    app_name: str,
+) -> tuple[str, str, str]:
+    """
+    依 SPEC v1.2.0 3.2 節自動從舊版單檔 WebLogic 設定推導 apCode 與 {ap} 範本：
+    1. 若 Profile 名稱開頭為 (7011) 或 [7011]，擷取 7011。
+    2. 否則若 appName 結尾為 _7011 或 -7011（含數字），擷取 7011。
+    3. 否則使用 appName（若非空）或 'AP1'。
+    """
+    clean_prof_name = (profile_name or "").strip()
+    clean_app_name = (app_name or "").strip()
+    clean_remote_path = (remote_path or "").strip()
+
+    m_lead = _LEADING_BRACKET_AP_RE.match(clean_prof_name)
+    if m_lead:
+        ap_code = m_lead.group(1).strip()
+    else:
+        m_tail = _TRAILING_DIGIT_SUFFIX_RE.search(clean_app_name)
+        if m_tail:
+            ap_code = m_tail.group(1).strip()
+        elif clean_app_name:
+            ap_code = clean_app_name
+        else:
+            ap_code = "AP1"
+
+    remote_tpl = (
+        clean_remote_path.replace(ap_code, "{ap}")
+        if ap_code and ap_code in clean_remote_path
+        else clean_remote_path
+    )
+    app_tpl = (
+        clean_app_name.replace(ap_code, "{ap}")
+        if ap_code and ap_code in clean_app_name
+        else clean_app_name
+    )
+    return ap_code, remote_tpl, app_tpl
+
+
+def normalize_legacy_profile_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """
+    將缺少 mode 欄位的舊版 (v1.0.0 / v1.1.0) Profile 物件轉型為 v1.2.0 結構 (SPEC v1.2.0 3.2)。
+    若已包含 mode 欄位則原樣回傳交由後續驗證。
+    """
+    if "mode" in raw and raw.get("mode") is not None:
+        return raw
+
+    files_raw = raw.get("files")
+    wl_legacy = raw.get("weblogicRedeploy")
+
+    has_wl_intent = False
+    if isinstance(wl_legacy, dict):
+        if wl_legacy.get("enabled") is True:
+            has_wl_intent = True
+        elif isinstance(wl_legacy.get("appName"), str) and wl_legacy.get("appName", "").strip():
+            has_wl_intent = True
+
+    # 符合單檔 WebLogic 設定 -> 自動轉型為 mode: "weblogic"
+    if (
+        has_wl_intent
+        and isinstance(files_raw, list)
+        and len(files_raw) == 1
+        and isinstance(files_raw[0], dict)
+    ):
+        f0 = files_raw[0]
+        local_path = f0.get("localPath", "")
+        remote_path = f0.get("remotePath", "")
+        prof_name = str(raw.get("name") or "")
+        app_name = str(wl_legacy.get("appName") or "") if isinstance(wl_legacy, dict) else ""
+        ap_code, remote_tpl, app_tpl = infer_ap_code_and_templates(
+            profile_name=prof_name,
+            remote_path=str(remote_path or ""),
+            app_name=app_name,
+        )
+        raw_f0_id = f0.get("id")
+        if isinstance(raw_f0_id, str) and raw_f0_id.strip():
+            clean_suffix = raw_f0_id.strip()
+            if clean_suffix.startswith("file-"):
+                clean_suffix = clean_suffix[5:]
+            ap_id = f"ap-{clean_suffix}"
+        else:
+            ap_id = f"ap-{uuid.uuid4().hex[:8]}"
+
+        converted = {
+            "id": raw.get("id"),
+            "name": raw.get("name"),
+            "mode": ProfileMode.WEBLOGIC,
+            "serverId": raw.get("serverId"),
+            "weblogic": {
+                "localPath": local_path,
+                "redeployEnabled": wl_legacy.get("enabled", False),
+                "remotePathTemplate": remote_tpl,
+                "appNameTemplate": app_tpl,
+                "timeoutSeconds": wl_legacy.get("timeoutSeconds", DEFAULT_WEBLOGIC_TIMEOUT_SECONDS),
+                "redeployPath": wl_legacy.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH),
+                "requestBodyJson": wl_legacy.get("requestBodyJson", ""),
+                "apTargets": [
+                    {
+                        "id": ap_id,
+                        "apCode": ap_code,
+                        "remotePath": remote_path,
+                        "appName": wl_legacy.get("appName", ""),
+                        "targets": wl_legacy.get("targets", ""),
+                    }
+                ],
+            },
+        }
+        return converted
+
+    # 其餘轉為 mode: "standard"
+    converted_std: dict[str, Any] = {
+        "id": raw.get("id"),
+        "name": raw.get("name"),
+        "mode": ProfileMode.STANDARD,
+        "serverId": raw.get("serverId"),
+        "files": files_raw,
+    }
+    # 邊界相容保護：若舊版有多筆檔案同時設定了 weblogicRedeploy，保留驗證與相容執行能力
+    if wl_legacy is not None:
+        converted_std["_rawLegacyWeblogic"] = wl_legacy
+    return converted_std
+
+
 def validate_local_path(local_path: Any) -> str:
     """
-    驗證 Windows 本機絕對檔案路徑 (SPEC 9.3, 9.4)：
+    驗證 Windows 本機絕對檔案路徑：
     - 不支援相對路徑。
     - 不得以 \\ 或 / 結尾。
     - 必須為磁碟機絕對路徑 (如 C:\\dir\\file.txt) 或 UNC 路徑 (\\\\server\\share\\file.txt)。
@@ -375,7 +512,6 @@ def validate_local_path(local_path: Any) -> str:
             f"localPath 必須為 Windows 本機絕對檔案路徑（不支援相對路徑）：{local_path}",
             status_code=400,
         )
-    # 檢查路徑區段是否包含 . 或 .. 相對路徑導覽
     normalized_sep = local_path.replace("/", "\\")
     parts = [p for p in normalized_sep.split("\\") if p]
     if any(p in (".", "..") for p in parts):
@@ -389,7 +525,7 @@ def validate_local_path(local_path: Any) -> str:
 
 def validate_remote_path(remote_path: Any) -> str:
     """
-    驗證 Linux 絕對檔案路徑 (SPEC 9.3, 9.4)：
+    驗證 Linux 絕對檔案路徑：
     - 必須以 / 開頭，且不得以 / 結尾。
     - 禁止包含 /../、/./、反斜線 \\ 或空路徑區段 (//)。
     """
@@ -427,8 +563,215 @@ def validate_remote_path(remote_path: Any) -> str:
     return remote_path
 
 
+def validate_profile_weblogic_mode_block(
+    raw_wl: Any,
+    prof_id: str = "",
+    server_weblogic_configured: bool = True,
+    allow_auto_ap_id: bool = False,
+    existing_ap_ids: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """驗證並正規化 mode == 'weblogic' 的 weblogic 多 AP 設定區塊 (SPEC v1.2.0 5.2)。"""
+    if not isinstance(raw_wl, dict):
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 在 weblogic 模式下必須提供有效的 weblogic 設定物件。",
+            status_code=400,
+        )
+
+    local_path = validate_local_path(raw_wl.get("localPath"))
+
+    redeploy_enabled = raw_wl.get("redeployEnabled", True)
+    if not isinstance(redeploy_enabled, bool):
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 的 weblogic.redeployEnabled 必須為布林值。",
+            status_code=400,
+        )
+
+    remote_tpl_raw = raw_wl.get("remotePathTemplate", "")
+    if remote_tpl_raw is None:
+        remote_tpl_raw = ""
+    if not isinstance(remote_tpl_raw, str):
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 的 weblogic.remotePathTemplate 必須為字串。",
+            status_code=400,
+        )
+    remote_path_template = remote_tpl_raw.strip()
+
+    app_tpl_raw = raw_wl.get("appNameTemplate", "")
+    if app_tpl_raw is None:
+        app_tpl_raw = ""
+    if not isinstance(app_tpl_raw, str):
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 的 weblogic.appNameTemplate 必須為字串。",
+            status_code=400,
+        )
+    app_name_template = app_tpl_raw.strip()
+
+    timeout_raw = raw_wl.get("timeoutSeconds", DEFAULT_WEBLOGIC_TIMEOUT_SECONDS)
+    if timeout_raw is None:
+        timeout_raw = DEFAULT_WEBLOGIC_TIMEOUT_SECONDS
+    if not is_strict_int(timeout_raw) or timeout_raw < 10 or timeout_raw > 3600:
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 的 WebLogic 等待逾時秒數 (timeoutSeconds) 必須為 10 到 3600 之間的整數。",
+            status_code=400,
+        )
+
+    redeploy_path_raw = raw_wl.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH)
+    if not isinstance(redeploy_path_raw, str):
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 的 weblogic.redeployPath 必須為字串。",
+            status_code=400,
+        )
+    redeploy_path = redeploy_path_raw.strip() or DEFAULT_WEBLOGIC_REDEPLOY_PATH
+
+    body_raw = raw_wl.get("requestBodyJson", "")
+    if body_raw is None:
+        body_raw = ""
+    if not isinstance(body_raw, str):
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 的 weblogic.requestBodyJson 必須為字串。",
+            status_code=400,
+        )
+    request_body_json = body_raw.strip()
+    if request_body_json:
+        try:
+            json.loads(request_body_json)
+        except Exception as exc:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 的 WebLogic Request Body 不是合法的 JSON 格式：{exc}",
+                status_code=400,
+            ) from None
+
+    ap_targets_raw = raw_wl.get("apTargets")
+    if not isinstance(ap_targets_raw, list) or len(ap_targets_raw) == 0:
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 的 weblogic.apTargets 必須包含至少一筆 AP 目標設定。",
+            status_code=400,
+        )
+
+    seen_ap_ids: set[str] = set()
+    seen_ap_codes: set[str] = set()
+    validated_ap_targets: list[dict[str, Any]] = []
+
+    for ap_item in ap_targets_raw:
+        if not isinstance(ap_item, dict):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 中的 AP 目標項目必須為 JSON 物件。",
+                status_code=400,
+            )
+
+        raw_ap_id = ap_item.get("id")
+        if isinstance(raw_ap_id, str) and raw_ap_id.strip():
+            ap_id = raw_ap_id.strip()
+            if allow_auto_ap_id and existing_ap_ids is not None and ap_id not in existing_ap_ids:
+                ap_id = f"ap-{uuid.uuid4().hex[:8]}"
+        elif allow_auto_ap_id:
+            ap_id = f"ap-{uuid.uuid4().hex[:8]}"
+        else:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 中的 AP 目標缺少有效 id。",
+                status_code=400,
+            )
+
+        if allow_auto_ap_id:
+            while ap_id in seen_ap_ids:
+                ap_id = f"ap-{uuid.uuid4().hex[:8]}"
+        elif ap_id in seen_ap_ids:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 中存在重複的 AP 目標 ID：{ap_id}",
+                status_code=400,
+            )
+        seen_ap_ids.add(ap_id)
+
+        ap_code_raw = ap_item.get("apCode")
+        if not isinstance(ap_code_raw, str) or not ap_code_raw.strip():
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 中的 AP 代碼 (apCode) 為必填且不得為空白。",
+                status_code=400,
+            )
+        ap_code = ap_code_raw.strip()
+        if ap_code in seen_ap_codes:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 中存在重複的 AP 代碼 (apCode)：{ap_code}",
+                status_code=400,
+            )
+        seen_ap_codes.add(ap_code)
+
+        remote_path = validate_remote_path(ap_item.get("remotePath"))
+
+        app_name_raw = ap_item.get("appName", "")
+        if app_name_raw is None:
+            app_name_raw = ""
+        if not isinstance(app_name_raw, str):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 中 AP ({ap_code}) 的 appName 必須為字串。",
+                status_code=400,
+            )
+        app_name = app_name_raw.strip()
+
+        targets_raw = ap_item.get("targets", "")
+        if targets_raw is None:
+            targets_raw = ""
+        if not isinstance(targets_raw, str):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 中 AP ({ap_code}) 的 targets 必須為字串。",
+                status_code=400,
+            )
+        targets = targets_raw.strip()
+
+        if redeploy_enabled and not app_name:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({prof_id}) 已啟用 WebLogic Redeploy，AP ({ap_code}) 的 AP 名稱 (appName) 為必填。",
+                status_code=400,
+            )
+
+        validated_ap_targets.append(
+            {
+                "id": ap_id,
+                "apCode": ap_code,
+                "remotePath": remote_path,
+                "appName": app_name,
+                "targets": targets,
+            }
+        )
+
+    if redeploy_enabled and not server_weblogic_configured:
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({prof_id}) 啟用了 WebLogic Redeploy，但所選的目標 Server 尚未設定 WebLogic Admin 連線資訊（URL、帳號、密碼）。",
+            status_code=400,
+        )
+
+    return {
+        "localPath": local_path,
+        "redeployEnabled": redeploy_enabled,
+        "remotePathTemplate": remote_path_template,
+        "appNameTemplate": app_name_template,
+        "timeoutSeconds": timeout_raw,
+        "redeployPath": redeploy_path,
+        "requestBodyJson": request_body_json,
+        "apTargets": validated_ap_targets,
+    }
+
+
 def validate_appsettings_data(data: Any) -> dict[str, Any]:
-    """驗證 appsettings.json 結構，向下相容 schemaVersion 1 與 2 (SPEC 4.1, 7.1)。"""
+    """驗證 appsettings.json 結構，向下相容 schemaVersion 1、2 與 3。"""
     if not isinstance(data, dict):
         raise AppError(ErrorCode.CONFIG_INVALID, "appsettings.json 必須為 JSON 物件。")
     schema_version = data.get("schemaVersion")
@@ -445,7 +788,7 @@ def validate_appsettings_data(data: Any) -> dict[str, Any]:
 
 
 def validate_server_record(raw: Any) -> dict[str, Any]:
-    """驗證單筆 Server 設定紀錄，並自動向下相容補齊 weblogic 欄位 (SPEC 5.2)。"""
+    """驗證單筆 Server 設定紀錄，並自動向下相容補齊 weblogic 欄位。"""
     if not isinstance(raw, dict):
         raise AppError(ErrorCode.CONFIG_INVALID, "Server 項目必須為 JSON 物件。")
 
@@ -465,7 +808,6 @@ def validate_server_record(raw: Any) -> dict[str, Any]:
         raise AppError(ErrorCode.CONFIG_INVALID, f"Server ({srv_id}) 的 username 為必填非空白字串。")
 
     password_b64 = raw.get("passwordBase64")
-    # 驗證 Base64 可正常解碼為非空 UTF-8 字串
     decode_password_base64(password_b64)
 
     weblogic_cfg = validate_server_weblogic_record(raw.get("weblogic"), srv_id=srv_id.strip())
@@ -482,7 +824,7 @@ def validate_server_record(raw: Any) -> dict[str, Any]:
 
 
 def validate_servers_file_data(data: Any) -> dict[str, Any]:
-    """驗證 servers.json 結構與 ID 唯一性，支援 schemaVersion 1 與 2 (SPEC 4.1, 5.1)。"""
+    """驗證 servers.json 結構與 ID 唯一性，支援 schemaVersion 1、2 與 3。"""
     if not isinstance(data, dict):
         raise AppError(ErrorCode.CONFIG_INVALID, "servers.json 必須為 JSON 物件。")
     schema_version = data.get("schemaVersion")
@@ -517,33 +859,76 @@ def validate_profile_record(
     raw: Any,
     valid_server_ids: set[str],
     weblogic_configured_server_ids: Optional[set[str]] = None,
+    allow_auto_sub_ids: bool = False,
 ) -> dict[str, Any]:
-    """驗證單筆 Deployment Profile 設定紀錄，並自動向下相容補齊 weblogicRedeploy 欄位 (SPEC 6.1, 6.2)。"""
+    """
+    驗證單筆 Deployment Profile 設定紀錄 (SPEC v1.2.0 3.2, 5.2)。
+    自動將缺少 mode 的 v1.0.0 / v1.1.0 紀錄無損轉型為 v1.2.0 的 standard 或 weblogic 模式。
+    """
     if not isinstance(raw, dict):
         raise AppError(ErrorCode.CONFIG_INVALID, "佈署設定項目必須為 JSON 物件。")
 
-    prof_id = raw.get("id")
+    normalized_raw = normalize_legacy_profile_dict(raw)
+
+    prof_id = normalized_raw.get("id")
     if not isinstance(prof_id, str) or not prof_id.strip():
         raise AppError(ErrorCode.CONFIG_INVALID, "佈署設定 id 為必填字串。")
+    clean_prof_id = prof_id.strip()
 
-    name = raw.get("name")
+    name = normalized_raw.get("name")
     if not isinstance(name, str) or not name.strip():
-        raise AppError(ErrorCode.CONFIG_INVALID, f"佈署設定 ({prof_id}) 的 name 為必填非空白字串。")
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({clean_prof_id}) 的 name 為必填非空白字串。",
+        )
 
-    server_id = raw.get("serverId")
+    mode = normalized_raw.get("mode")
+    if not isinstance(mode, str) or mode not in ProfileMode.ALL:
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({clean_prof_id}) 的 mode 必須為 'standard' 或 'weblogic'。",
+            status_code=400,
+        )
+
+    server_id = normalized_raw.get("serverId")
     if not isinstance(server_id, str) or not server_id.strip():
-        raise AppError(ErrorCode.CONFIG_INVALID, f"佈署設定 ({prof_id}) 的 serverId 為必填字串。")
+        raise AppError(
+            ErrorCode.CONFIG_INVALID,
+            f"佈署設定 ({clean_prof_id}) 的 serverId 為必填字串。",
+        )
     if server_id not in valid_server_ids:
         raise AppError(
             ErrorCode.CONFIG_INVALID,
-            f"佈署設定 ({prof_id}) 引用了不存在的 Server ID：{server_id}",
+            f"佈署設定 ({clean_prof_id}) 引用了不存在的 Server ID：{server_id}",
         )
 
-    files_raw = raw.get("files")
+    srv_wl_ok = (
+        True
+        if weblogic_configured_server_ids is None
+        else (server_id in weblogic_configured_server_ids)
+    )
+
+    if mode == ProfileMode.WEBLOGIC:
+        weblogic_block = validate_profile_weblogic_mode_block(
+            normalized_raw.get("weblogic"),
+            prof_id=clean_prof_id,
+            server_weblogic_configured=srv_wl_ok,
+            allow_auto_ap_id=allow_auto_sub_ids,
+        )
+        return {
+            "id": clean_prof_id,
+            "name": name.strip(),
+            "mode": ProfileMode.WEBLOGIC,
+            "serverId": server_id,
+            "weblogic": weblogic_block,
+        }
+
+    # mode == ProfileMode.STANDARD
+    files_raw = normalized_raw.get("files")
     if not isinstance(files_raw, list) or len(files_raw) == 0:
         raise AppError(
             ErrorCode.CONFIG_INVALID,
-            f"佈署設定 ({prof_id}) 的 files 必須為包含至少一筆檔案對應的陣列。",
+            f"佈署設定 ({clean_prof_id}) 的 files 必須為包含至少一筆檔案對應的陣列。",
         )
 
     seen_file_ids: set[str] = set()
@@ -552,15 +937,25 @@ def validate_profile_record(
 
     for f_item in files_raw:
         if not isinstance(f_item, dict):
-            raise AppError(ErrorCode.CONFIG_INVALID, f"佈署設定 ({prof_id}) 中的檔案對應必須為物件。")
-        f_id = f_item.get("id")
-        if not isinstance(f_id, str) or not f_id.strip():
-            raise AppError(ErrorCode.CONFIG_INVALID, f"佈署設定 ({prof_id}) 中的檔案對應缺少有效 id。")
-        f_id = f_id.strip()
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({clean_prof_id}) 中的檔案對應必須為物件。",
+            )
+        raw_fid = f_item.get("id")
+        if isinstance(raw_fid, str) and raw_fid.strip():
+            f_id = raw_fid.strip()
+        elif allow_auto_sub_ids:
+            f_id = f"file-{uuid.uuid4().hex[:8]}"
+        else:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"佈署設定 ({clean_prof_id}) 中的檔案對應缺少有效 id。",
+            )
+
         if f_id in seen_file_ids:
             raise AppError(
                 ErrorCode.CONFIG_INVALID,
-                f"佈署設定 ({prof_id}) 中存在重複的檔案對應 ID：{f_id}",
+                f"佈署設定 ({clean_prof_id}) 中存在重複的檔案對應 ID：{f_id}",
             )
         seen_file_ids.add(f_id)
 
@@ -570,7 +965,7 @@ def validate_profile_record(
         if remote_path in seen_remote_paths:
             raise AppError(
                 ErrorCode.CONFIG_INVALID,
-                f"佈署設定 ({prof_id}) 中包含重複的遠端目標路徑 remotePath：{remote_path}",
+                f"佈署設定 ({clean_prof_id}) 中包含重複的遠端目標路徑 remotePath：{remote_path}",
             )
         seen_remote_paths.add(remote_path)
 
@@ -582,24 +977,26 @@ def validate_profile_record(
             }
         )
 
-    srv_wl_ok = (
-        True
-        if weblogic_configured_server_ids is None
-        else (server_id in weblogic_configured_server_ids)
-    )
-    weblogic_redeploy = validate_profile_weblogic_redeploy_record(
-        raw.get("weblogicRedeploy"),
-        prof_id=prof_id.strip(),
-        server_weblogic_configured=srv_wl_ok,
-    )
-
-    return {
-        "id": prof_id.strip(),
+    result_std: dict[str, Any] = {
+        "id": clean_prof_id,
         "name": name.strip(),
+        "mode": ProfileMode.STANDARD,
         "serverId": server_id,
         "files": validated_files,
-        "weblogicRedeploy": weblogic_redeploy,
     }
+
+    # 驗證並視需要保留極端舊版「多檔 + 啟用 WebLogic Redeploy」相容屬性
+    raw_legacy_wl = normalized_raw.get("_rawLegacyWeblogic") or normalized_raw.get("legacyWeblogicRedeploy")
+    if raw_legacy_wl is not None:
+        validated_legacy_wl = validate_profile_weblogic_redeploy_record(
+            raw_legacy_wl,
+            prof_id=clean_prof_id,
+            server_weblogic_configured=srv_wl_ok,
+        )
+        if validated_legacy_wl.get("enabled") is True:
+            result_std["legacyWeblogicRedeploy"] = validated_legacy_wl
+
+    return result_std
 
 
 def validate_deployments_file_data(
@@ -607,7 +1004,7 @@ def validate_deployments_file_data(
     valid_server_ids: set[str],
     weblogic_configured_server_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """驗證 deployments.json 結構與引用完整性，支援 schemaVersion 1 與 2 (SPEC 4.1, 6.1)。"""
+    """驗證 deployments.json 結構與引用完整性，支援 schemaVersion 1、2 與 3。"""
     if not isinstance(data, dict):
         raise AppError(ErrorCode.CONFIG_INVALID, "deployments.json 必須為 JSON 物件。")
     schema_version = data.get("schemaVersion")

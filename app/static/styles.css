@@ -751,3 +751,232 @@ select:focus {
 .hidden {
   display: none !important;
 }
+
+
+/* ==================== v1.2.0 新增樣式 ==================== */
+
+.version-tag {
+  font-size: 11px;
+  font-weight: 600;
+  background: #1e293b;
+  color: #93c5fd;
+  padding: 2px 7px;
+  border-radius: 999px;
+  vertical-align: middle;
+  margin-left: 6px;
+}
+
+.alert-info {
+  background-color: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+}
+
+/* 模式切換 Segmented Control */
+.mode-segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: #f1f5f9;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+}
+
+.mode-seg-item {
+  margin: 0;
+  cursor: pointer;
+}
+
+.mode-seg-item input[type="radio"] {
+  display: none;
+}
+
+.mode-seg-item span {
+  display: block;
+  text-align: center;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #475569;
+  transition: all 0.15s ease;
+}
+
+.mode-seg-item input[type="radio"]:checked + span {
+  background: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.3);
+}
+
+/* {ap} 變數範本快速產生器 */
+.template-helper-box {
+  background: #f0f9ff;
+  border: 1px dashed #7dd3fc;
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+/* AP 目標編輯列 */
+.ap-target-row {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ap-target-row.dragging {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.ap-target-row.drag-over {
+  border-color: var(--primary);
+  background: #eff6ff;
+}
+
+.ap-target-grid-top {
+  display: grid;
+  grid-template-columns: 120px 1.3fr 1fr;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+@media (max-width: 768px) {
+  .ap-target-grid-top {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 拖曳與上下排序控制項 */
+.order-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.drag-handle {
+  cursor: grab;
+  color: #64748b;
+  font-size: 16px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 4px;
+  user-select: none;
+}
+
+.drag-handle:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.drag-handle:active {
+  cursor: grabbing;
+}
+
+.btn-xs {
+  padding: 3px 6px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+tr.sortable-row.dragging {
+  opacity: 0.45;
+}
+
+tr.sortable-row.drag-over td {
+  background-color: #eff6ff !important;
+  border-top: 2px solid var(--primary);
+}
+
+/* 快速卡片上的 AP 快捷按鈕 */
+.ap-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.ap-chip-btn {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #93c5fd;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ap-chip-btn:hover:not(:disabled) {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+}
+
+.ap-chip-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ap-tag-static {
+  display: inline-block;
+  background: #eff6ff;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  margin-right: 4px;
+  margin-top: 3px;
+}
+
+/* 確認佈署 Modal 內的 AP 單選器 */
+.ap-selector-box {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.ap-selector-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ap-radio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #ffffff;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  color: #334155;
+  margin: 0;
+  transition: all 0.15s ease;
+}
+
+.ap-radio-pill:hover {
+  border-color: var(--primary);
+}
+
+.ap-radio-pill.selected {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+  box-shadow: 0 2px 5px rgba(37, 99, 235, 0.25);
+}
+
+.ap-radio-pill input[type="radio"] {
+  display: none;
+}
