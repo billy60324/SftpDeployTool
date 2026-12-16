@@ -7,11 +7,12 @@ import os
 import posixpath
 import socket
 import stat
-from typing import Optional
+from typing import Any, Optional
 
 import paramiko
 
 from app.errors import AppError, ErrorCode
+from app.ssh_tunnel import JumpHop, SshJumpTunnel, parse_jump_hops
 
 CONNECT_TIMEOUT_SEC = 15.0
 AUTH_TIMEOUT_SEC = 30.0
@@ -56,6 +57,7 @@ class SftpSession:
         connect_timeout: float = CONNECT_TIMEOUT_SEC,
         auth_timeout: float = AUTH_TIMEOUT_SEC,
         transfer_timeout: float = TRANSFER_TIMEOUT_SEC,
+        jump_hops: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -64,31 +66,52 @@ class SftpSession:
         self.connect_timeout = connect_timeout
         self.auth_timeout = auth_timeout
         self.transfer_timeout = transfer_timeout
+        self.jump_hops: list[JumpHop] = parse_jump_hops(jump_hops)
 
-        self._sock: Optional[socket.socket] = None
+        self._jump_tunnel: Optional[SshJumpTunnel] = None
+        self._sock: Optional[Any] = None
         self._transport: Optional[paramiko.Transport] = None
         self._sftp: Optional[paramiko.SFTPClient] = None
 
     def connect(self) -> None:
         """
-        建立 TCP 連線、SSH 交握、密碼認證與開啟 SFTP 子系統。
+        建立 TCP 連線（直連或經 SSH 跳板通道）、SSH 交握、密碼認證與開啟 SFTP 子系統。
         失敗時拋出 AppError（代碼為 SFTP_TIMEOUT / SFTP_AUTH_FAILED / SFTP_CONNECTION_FAILED）。
         """
-        try:
-            self._sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        except Exception as exc:
-            self.close()
-            if _is_timeout_exception(exc):
+        if self.jump_hops:
+            tunnel = SshJumpTunnel(
+                hops=self.jump_hops,
+                connect_timeout=self.connect_timeout,
+                auth_timeout=self.auth_timeout,
+                error_domain="sftp",
+            )
+            try:
+                tunnel.connect()
+                self._jump_tunnel = tunnel
+                self._sock = tunnel.open_tcp_channel(
+                    self.host,
+                    self.port,
+                    timeout=self.connect_timeout,
+                )
+            except Exception:
+                self.close()
+                raise
+        else:
+            try:
+                self._sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
+            except Exception as exc:
+                self.close()
+                if _is_timeout_exception(exc):
+                    raise AppError(
+                        ErrorCode.SFTP_TIMEOUT,
+                        f"連線至 SFTP Server ({self.host}:{self.port}) 逾時。",
+                        status_code=504,
+                    ) from None
                 raise AppError(
-                    ErrorCode.SFTP_TIMEOUT,
-                    f"連線至 SFTP Server ({self.host}:{self.port}) 逾時。",
-                    status_code=504,
+                    ErrorCode.SFTP_CONNECTION_FAILED,
+                    f"無法連線至 SFTP Server ({self.host}:{self.port})：{exc}",
+                    status_code=502,
                 ) from None
-            raise AppError(
-                ErrorCode.SFTP_CONNECTION_FAILED,
-                f"無法連線至 SFTP Server ({self.host}:{self.port})：{exc}",
-                status_code=502,
-            ) from None
 
         try:
             self._transport = paramiko.Transport(self._sock)
@@ -158,6 +181,8 @@ class SftpSession:
             ) from None
 
     def is_active(self) -> bool:
+        if self._jump_tunnel is not None and not self._jump_tunnel.is_active():
+            return False
         if self._transport is None or not self._transport.is_active():
             return False
         if self._sftp is None:
@@ -186,6 +211,12 @@ class SftpSession:
             except Exception:
                 pass
             self._sock = None
+        if self._jump_tunnel is not None:
+            try:
+                self._jump_tunnel.close()
+            except Exception:
+                pass
+            self._jump_tunnel = None
 
     def upload_single_file(self, local_path: str, remote_path: str) -> SftpFileUploadResult:
         """
@@ -467,10 +498,11 @@ def test_sftp_server_connection(
     password: str,
     connect_timeout: float = CONNECT_TIMEOUT_SEC,
     auth_timeout: float = AUTH_TIMEOUT_SEC,
+    jump_hops: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, str]:
     """
-    測試已保存的 Server 連線資訊 (SPEC 11.1, 15.2, 15.6)：
-    驗證能否建立 SFTP 連線及完成認證。
+    測試已保存的 Server 連線資訊 (SPEC 11.1, 15.2, 15.6, v1.3.0 3.3)：
+    驗證能否建立 SFTP 連線及完成認證（支援直連或經 SSH 跳板機）。
     """
     session = SftpSession(
         host=host,
@@ -479,9 +511,16 @@ def test_sftp_server_connection(
         password=password,
         connect_timeout=connect_timeout,
         auth_timeout=auth_timeout,
+        jump_hops=jump_hops,
     )
     try:
         session.connect()
+        if session.jump_hops:
+            hop_chain = " → ".join(f"{h.name} ({h.host}:{h.port})" for h in session.jump_hops)
+            return {
+                "status": "OK",
+                "message": f"[1/2] 跳板機 {hop_chain} 認證成功 → [2/2] 目標機 {host}:{port} SFTP 認證成功。",
+            }
         return {
             "status": "OK",
             "message": f"成功連線至 {host}:{port} 並完成 SFTP 認證。",

@@ -1010,12 +1010,12 @@ def test_ac32_config_export_and_import_overwrite_and_merge(tmp_path: Path) -> No
         },
     ).json()
 
-    # 匯出設定檔 (v1.2.0 升級為 schemaVersion: 3)
+    # 匯出設定檔 (v1.3.0 升級為 schemaVersion: 4)
     exp_resp = client_a.get("/api/config/export")
     assert exp_resp.status_code == 200
     exported_data = exp_resp.json()
     assert exported_data["exportType"] == "SftpDeployToolConfig"
-    assert exported_data["schemaVersion"] == 3
+    assert exported_data["schemaVersion"] == 4
     assert len(exported_data["servers"]) == 1
     assert len(exported_data["deploymentProfiles"]) == 1
     assert exported_data["servers"][0]["passwordBase64"] != ""
@@ -1519,9 +1519,9 @@ def test_ac38_ac39_ac40_ac41_weblogic_multi_ap_single_select_deploy_and_history(
         ap_7013_id = next(a["id"] for a in ap_targets if a["apCode"] == "7013")
         ap_7015_id = next(a["id"] for a in ap_targets if a["apCode"] == "7015")
 
-        # 檢查寫入磁碟之 deployments.json 為 schemaVersion: 3
+        # 檢查寫入磁碟之 deployments.json 為 schemaVersion: 4
         disk_dep = json.loads((base_dir / "deployments.json").read_text(encoding="utf-8"))
-        assert disk_dep["schemaVersion"] == 3
+        assert disk_dep["schemaVersion"] == 4
 
         # 多 AP 設定若觸發時未傳入 apTargetId，必須拒絕執行
         missing_ap_resp = client.post("/api/deployments", json={"profileId": prof_id})
@@ -1913,6 +1913,693 @@ def test_ac45_ac46_reorder_servers_and_profiles(tmp_path: Path) -> None:
     assert [
         p["id"] for p in client_restarted.get("/api/profiles").json()["deploymentProfiles"]
     ] == new_prof_order
+
+
+# ==============================================================================
+# v1.3.0 驗收測試：AC-47 ~ AC-55（SSH 跳板機通道、新 AP 首次佈署並啟動、向下相容）
+# ==============================================================================
+
+
+def test_ac47_jump_host_validation_cycle_and_delete_protection(tmp_path: Path) -> None:
+    """
+    AC-47: Server 設定支援 jumpHost；能阻擋自我引用與循環引用，
+    被作為跳板機引用的 Server 禁止刪除 (409 SERVER_IN_USE)，複製 Server 時完整保留 jumpHost。
+    """
+    base_dir = tmp_path / "ac47_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+
+    jump_srv = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDLDT",
+            "host": "10.1.1.10",
+            "port": 22,
+            "username": "deploy",
+            "password": "jump_pw",
+        },
+    ).json()
+    jump_id = jump_srv["id"]
+    assert jump_srv["jumpHost"] == {
+        "enabled": False,
+        "jumpServerId": "",
+        "jumpServerName": "",
+        "tunnelWeblogic": False,
+    }
+
+    target_resp = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDAPB",
+            "host": "10.1.1.20",
+            "port": 22,
+            "username": "weblogic",
+            "password": "target_pw",
+            "jumpHost": {
+                "enabled": True,
+                "jumpServerId": jump_id,
+                "tunnelWeblogic": False,
+            },
+        },
+    )
+    assert target_resp.status_code == 201
+    target_srv = target_resp.json()
+    target_id = target_srv["id"]
+    assert target_srv["jumpHost"]["enabled"] is True
+    assert target_srv["jumpHost"]["jumpServerId"] == jump_id
+    assert target_srv["jumpHost"]["jumpServerName"] == "FA5EDLDT"
+    assert target_srv["jumpHost"]["tunnelWeblogic"] is False
+
+    # 檢查跳板機的 referencedAsJumpBy 狀態
+    servers_list = client.get("/api/servers").json()["servers"]
+    jump_item = next(s for s in servers_list if s["id"] == jump_id)
+    assert jump_item["referencedAsJumpBy"] == [{"id": target_id, "name": "FA5EDAPB"}]
+
+    # 禁止自我引用
+    self_ref_resp = client.put(
+        f"/api/servers/{jump_id}",
+        json={
+            "name": "FA5EDLDT",
+            "host": "10.1.1.10",
+            "port": 22,
+            "username": "deploy",
+            "jumpHost": {"enabled": True, "jumpServerId": jump_id, "tunnelWeblogic": False},
+        },
+    )
+    assert self_ref_resp.status_code == 400
+    assert self_ref_resp.json()["error"]["code"] == ErrorCode.CONFIG_INVALID
+
+    # 禁止循環引用 (FA5EDLDT -> FA5EDAPB -> FA5EDLDT)
+    cycle_resp = client.put(
+        f"/api/servers/{jump_id}",
+        json={
+            "name": "FA5EDLDT",
+            "host": "10.1.1.10",
+            "port": 22,
+            "username": "deploy",
+            "jumpHost": {"enabled": True, "jumpServerId": target_id, "tunnelWeblogic": False},
+        },
+    )
+    assert cycle_resp.status_code == 400
+    assert cycle_resp.json()["error"]["code"] == ErrorCode.CONFIG_INVALID
+
+    # 禁止刪除正被引用為跳板機的 Server
+    del_resp = client.delete(f"/api/servers/{jump_id}")
+    assert del_resp.status_code == 409
+    assert del_resp.json()["error"]["code"] == ErrorCode.SERVER_IN_USE
+    assert del_resp.json()["error"]["details"]["referencedAsJumpBy"][0]["id"] == target_id
+
+    # 複製 Server 時保留 jumpHost 與安全繼承密碼
+    copy_resp = client.post(
+        "/api/servers",
+        json={
+            "copyFromServerId": target_id,
+            "name": "FA5EDAPB (複製)",
+            "host": "10.1.1.21",
+            "port": 22,
+            "username": "weblogic",
+        },
+    )
+    assert copy_resp.status_code == 201
+    assert copy_resp.json()["jumpHost"]["enabled"] is True
+    assert copy_resp.json()["jumpHost"]["jumpServerId"] == jump_id
+
+
+def test_ac48_sftp_over_real_jump_host_tunnel_and_forwarding_disabled(
+    tmp_path: Path, sftp_server: EmbeddedSftpTestServer, jump_server
+) -> None:
+    """
+    AC-48: 啟用 SSH 跳板機後，SFTP 連線測試與佈署上傳能經由真實跳板機 direct-tcpip 通道傳送檔案；
+    若跳板機禁用 Port Forwarding，應明確提示。且工作紀錄絕不外洩跳板機密碼。
+    """
+    base_dir = tmp_path / "ac48_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+
+    jump_srv = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDLDT",
+            "host": jump_server.host,
+            "port": jump_server.port,
+            "username": jump_server.username,
+            "password": jump_server.password,
+        },
+    ).json()
+
+    target_srv = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDAPB",
+            "host": sftp_server.host,
+            "port": sftp_server.port,
+            "username": sftp_server.username,
+            "password": sftp_server.password,
+            "jumpHost": {
+                "enabled": True,
+                "jumpServerId": jump_srv["id"],
+                "tunnelWeblogic": False,
+            },
+        },
+    ).json()
+
+    # 測試經由跳板機的 SFTP 連線測試
+    test_resp = client.post(f"/api/servers/{target_srv['id']}/test-connection")
+    assert test_resp.status_code == 200
+    msg = test_resp.json()["message"]
+    assert "[1/2] 跳板機" in msg
+    assert "FA5EDLDT" in msg
+    assert (sftp_server.host, sftp_server.port) in jump_server.forwarded_destinations
+
+    # 執行實際檔案上傳佈署
+    (sftp_server.root_dir / "opt" / "jump").mkdir(parents=True, exist_ok=True)
+    local_file = tmp_path / "jump_payload.jar"
+    local_file.write_bytes(b"JUMP_TUNNEL_UPLOAD_OK")
+
+    prof = client.post(
+        "/api/profiles",
+        json={
+            "name": "Jump Upload Job",
+            "mode": "standard",
+            "serverId": target_srv["id"],
+            "files": [{"localPath": str(local_file), "remotePath": "/opt/jump/jump_payload.jar"}],
+        },
+    ).json()
+
+    prev_fwd_cnt = len(jump_server.forwarded_destinations)
+    dep_resp = client.post("/api/deployments", json={"profileId": prof["id"]})
+    assert dep_resp.status_code == 202
+    job = wait_for_job_completion(client, dep_resp.json()["jobId"])
+    assert job["status"] == "SUCCEEDED"
+    assert len(jump_server.forwarded_destinations) > prev_fwd_cnt
+    assert sftp_server.remote_file_path("/opt/jump/jump_payload.jar").read_bytes() == b"JUMP_TUNNEL_UPLOAD_OK"
+    assert job["server"]["jumpHost"]["enabled"] is True
+    assert job["server"]["jumpHost"]["jumpServerName"] == "FA5EDLDT"
+
+    # 確認磁碟工作紀錄絕不包含跳板機或目標機明文密碼
+    disk_job_text = (base_dir / "logs" / "deployments" / f"{job['jobId']}.json").read_text(encoding="utf-8")
+    assert jump_server.password not in disk_job_text
+    assert sftp_server.password not in disk_job_text
+
+    # 模擬跳板機禁用 AllowTcpForwarding 時回傳明確診斷提示
+    jump_server.allow_tcp_forwarding = False
+    fail_resp = client.post(f"/api/servers/{target_srv['id']}/test-connection")
+    assert fail_resp.status_code == 502
+    assert "AllowTcpForwarding" in fail_resp.json()["error"]["message"]
+
+
+def test_ac49_weblogic_http_over_jump_tunnel(
+    tmp_path: Path, jump_server, mock_weblogic_server
+) -> None:
+    """
+    AC-49: 當 tunnelWeblogic=True 時，WebLogic 連線測試與 Targets 查詢經由 SSH 跳板機通道轉發；
+    當 tunnelWeblogic=False 時維持本機直連。
+    """
+    base_dir = tmp_path / "ac49_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+
+    jump_srv = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDLDT",
+            "host": jump_server.host,
+            "port": jump_server.port,
+            "username": jump_server.username,
+            "password": jump_server.password,
+        },
+    ).json()
+
+    # 1. tunnelWeblogic = False（直連）
+    direct_wl_srv = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDAPB-DirectWL",
+            "host": "10.0.0.2",
+            "port": 22,
+            "username": "weblogic",
+            "password": "pw",
+            "jumpHost": {
+                "enabled": True,
+                "jumpServerId": jump_srv["id"],
+                "tunnelWeblogic": False,
+            },
+            "weblogic": {
+                "adminUrl": mock_weblogic_server.admin_url,
+                "username": mock_weblogic_server.username,
+                "password": mock_weblogic_server.password,
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    ).json()
+
+    before_cnt = len(jump_server.forwarded_destinations)
+    r_direct = client.post(f"/api/servers/{direct_wl_srv['id']}/test-weblogic")
+    assert r_direct.status_code == 200
+    assert len(jump_server.forwarded_destinations) == before_cnt
+
+    # 2. tunnelWeblogic = True（經由跳板機轉發 HTTP）
+    tunnel_wl_srv = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDAPB-TunnelWL",
+            "host": "10.0.0.3",
+            "port": 22,
+            "username": "weblogic",
+            "password": "pw",
+            "jumpHost": {
+                "enabled": True,
+                "jumpServerId": jump_srv["id"],
+                "tunnelWeblogic": True,
+            },
+            "weblogic": {
+                "adminUrl": mock_weblogic_server.admin_url,
+                "username": mock_weblogic_server.username,
+                "password": mock_weblogic_server.password,
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    ).json()
+
+    r_tunnel = client.post(f"/api/servers/{tunnel_wl_srv['id']}/test-weblogic")
+    assert r_tunnel.status_code == 200
+    assert "[1/2] 跳板機" in r_tunnel.json()["message"]
+    assert (mock_weblogic_server.host, mock_weblogic_server.port) in jump_server.forwarded_destinations
+
+    # Targets 查詢亦走跳板機成功
+    before_tgt_cnt = len(jump_server.forwarded_destinations)
+    tgt_resp = client.get(f"/api/servers/{tunnel_wl_srv['id']}/weblogic/targets")
+    assert tgt_resp.status_code == 200
+    assert "test1" in tgt_resp.json()["servers"]
+    assert len(jump_server.forwarded_destinations) > before_tgt_cnt
+
+
+def test_ac50_ac51_weblogic_targets_and_app_inspection(
+    tmp_path: Path, mock_weblogic_server
+) -> None:
+    """
+    AC-50: GET /api/servers/{id}/weblogic/targets 可查詢 WebLogic Domain 的 Servers 與 Clusters。
+    AC-51: GET /api/profiles/{id}/weblogic-status 可偵測 AP 是否存在並回傳正確建議動作（401 絕不誤判）。
+    """
+    mock_weblogic_server.deployed_apps["PMCForcastSystemEAR_7013"] = {
+        "targets": [{"identity": ["servers", "test2"]}],
+        "sourcePath": "PMCForcastSystemEAR_7013.ear",
+        "state": "STATE_ACTIVE",
+    }
+
+    base_dir = tmp_path / "ac50_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+
+    srv_id = client.post(
+        "/api/servers",
+        json={
+            "name": "WL Server",
+            "host": "127.0.0.1",
+            "port": 22,
+            "username": "weblogic",
+            "password": "pw",
+            "weblogic": {
+                "adminUrl": mock_weblogic_server.admin_url,
+                "username": mock_weblogic_server.username,
+                "password": mock_weblogic_server.password,
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    ).json()["id"]
+
+    # AC-50
+    tgt_resp = client.get(f"/api/servers/{srv_id}/weblogic/targets")
+    assert tgt_resp.status_code == 200
+    assert set(["test1", "test2", "PC01"]).issubset(set(tgt_resp.json()["servers"]))
+    assert "Cluster_Prod" in tgt_resp.json()["clusters"]
+
+    ear_file = tmp_path / "App.ear"
+    ear_file.write_bytes(b"EAR")
+    prof = client.post(
+        "/api/profiles",
+        json={
+            "name": "PMCSystem",
+            "mode": "weblogic",
+            "serverId": srv_id,
+            "weblogic": {
+                "localPath": str(ear_file),
+                "redeployEnabled": True,
+                "apTargets": [
+                    {
+                        "apCode": "7011",
+                        "remotePath": "/upload/PMCForcastSystemEAR_7011.ear",
+                        "appName": "PMCForcastSystemEAR_7011",
+                        "targets": "test1",
+                    },
+                    {
+                        "apCode": "7013",
+                        "remotePath": "/upload/PMCForcastSystemEAR_7013.ear",
+                        "appName": "PMCForcastSystemEAR_7013",
+                        "targets": "test2",
+                    },
+                ],
+            },
+        },
+    ).json()
+    ap_7011 = prof["weblogic"]["apTargets"][0]["id"]
+    ap_7013 = prof["weblogic"]["apTargets"][1]["id"]
+
+    # AC-51: 7011 不存在 -> deploy
+    st_7011 = client.get(f"/api/profiles/{prof['id']}/weblogic-status?apTargetId={ap_7011}")
+    assert st_7011.status_code == 200
+    assert st_7011.json()["exists"] is False
+    assert st_7011.json()["recommendedAction"] == "deploy"
+    assert len(st_7011.json()["availableTargets"]) > 0
+
+    # AC-51: 7013 已存在且為 STATE_ACTIVE -> redeploy
+    st_7013 = client.get(f"/api/profiles/{prof['id']}/weblogic-status?apTargetId={ap_7013}")
+    assert st_7013.status_code == 200
+    assert st_7013.json()["exists"] is True
+    assert st_7013.json()["state"] == "STATE_ACTIVE"
+    assert st_7013.json()["currentTargets"] == ["test2"]
+    assert st_7013.json()["recommendedAction"] == "redeploy"
+
+    # AC-51: 帳密錯誤時回傳錯誤（不得誤判為 AP 不存在）
+    client.put(
+        f"/api/servers/{srv_id}",
+        json={
+            "name": "WL Server",
+            "host": "127.0.0.1",
+            "port": 22,
+            "username": "weblogic",
+            "weblogic": {
+                "adminUrl": mock_weblogic_server.admin_url,
+                "username": mock_weblogic_server.username,
+                "password": "WRONG_PASSWORD",
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    )
+    bad_auth_resp = client.get(f"/api/profiles/{prof['id']}/weblogic-status?apTargetId={ap_7011}")
+    assert bad_auth_resp.status_code == 502
+    assert bad_auth_resp.json()["error"]["code"] == ErrorCode.WEBLOGIC_AUTH_FAILED
+
+
+def test_ac52_ac53_new_ap_smart_deploy_and_start_with_target_save_and_cancel_edit(
+    tmp_path: Path, sftp_server: EmbeddedSftpTestServer, mock_weblogic_server
+) -> None:
+    """
+    AC-52: 新 AP 首次佈署完整執行 startEdit -> multipart deploy -> activate -> start，失敗時自動 cancelEdit。
+    AC-53: deployAction='auto' 智慧判斷（不存在走首次佈署並啟動，之後存在走 Redeploy），支援 targetsOverride 與 saveTargetToProfile。
+    """
+    from app.weblogic_client import run_weblogic_deploy_and_start, run_weblogic_redeploy
+
+    base_dir = tmp_path / "ac52_dir"
+    store = ConfigStore(base_dir)
+    store.initialize_and_load()
+
+    def fast_redeploy(**kwargs: Any):
+        kwargs["poll_interval_seconds"] = 0.02
+        return run_weblogic_redeploy(**kwargs)
+
+    def fast_deploy(**kwargs: Any):
+        kwargs["poll_interval_seconds"] = 0.02
+        return run_weblogic_deploy_and_start(**kwargs)
+
+    jobs = JobManager(
+        store,
+        weblogic_redeploy_runner=fast_redeploy,
+        weblogic_deploy_runner=fast_deploy,
+    )
+    client = TestClient(create_app(base_dir=base_dir, config_store=store, job_manager=jobs))
+
+    srv_id = client.post(
+        "/api/servers",
+        json={
+            "name": "FA5EDAPB",
+            "host": sftp_server.host,
+            "port": sftp_server.port,
+            "username": sftp_server.username,
+            "password": sftp_server.password,
+            "weblogic": {
+                "adminUrl": mock_weblogic_server.admin_url,
+                "username": mock_weblogic_server.username,
+                "password": mock_weblogic_server.password,
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    ).json()["id"]
+
+    (sftp_server.root_dir / "upload").mkdir(parents=True, exist_ok=True)
+    ear_file = tmp_path / "PMCForcastSystemEAR.ear"
+    ear_file.write_bytes(b"EAR_NEW_AP_BYTES")
+
+    prof = client.post(
+        "/api/profiles",
+        json={
+            "name": "PMCForcastSystem",
+            "mode": "weblogic",
+            "serverId": srv_id,
+            "weblogic": {
+                "localPath": str(ear_file),
+                "redeployEnabled": True,
+                "autoStartOnDeploy": True,
+                "apTargets": [
+                    {
+                        "apCode": "7011",
+                        "remotePath": "/upload/PMCForcastSystemEAR_7011.ear",
+                        "appName": "PMCForcastSystemEAR_7011",
+                        "targets": "",
+                    },
+                    {
+                        "apCode": "7802",
+                        "remotePath": "/upload/PMCForcastSystemEAR_7802.ear",
+                        "appName": "PMCForcastSystemEAR_7802",
+                        "targets": "PC01",
+                    },
+                ],
+            },
+        },
+    ).json()
+    ap_7011_id = prof["weblogic"]["apTargets"][0]["id"]
+    ap_7802_id = prof["weblogic"]["apTargets"][1]["id"]
+
+    # 1. AP 7011 尚不存在 -> deployAction='auto' 自動走首次佈署並啟動，且回存 targets='test1'
+    job1_resp = client.post(
+        "/api/deployments",
+        json={
+            "profileId": prof["id"],
+            "apTargetId": ap_7011_id,
+            "deployAction": "auto",
+            "targetsOverride": "test1",
+            "saveTargetToProfile": True,
+        },
+    )
+    assert job1_resp.status_code == 202
+    job1 = wait_for_job_completion(client, job1_resp.json()["jobId"])
+    assert job1["status"] == "SUCCEEDED"
+    assert job1["weblogicRedeploy"]["actionExecuted"] == "deploy_and_start"
+    assert mock_weblogic_server.start_edit_calls == 1
+    assert mock_weblogic_server.activate_calls == 1
+    assert mock_weblogic_server.edit_locked is False
+    assert len(mock_weblogic_server.deploy_calls) == 1
+    assert mock_weblogic_server.deploy_calls[0]["filename"] == "PMCForcastSystemEAR_7011.ear"
+    assert mock_weblogic_server.deploy_calls[0]["fileBytes"] == b"EAR_NEW_AP_BYTES"
+    assert mock_weblogic_server.deploy_calls[0]["model"] == {
+        "name": "PMCForcastSystemEAR_7011",
+        "targets": [{"identity": ["servers", "test1"]}],
+    }
+    assert len(mock_weblogic_server.start_calls) == 1
+    assert mock_weblogic_server.start_calls[0]["body"] == {"targets": ["test1"]}
+    assert mock_weblogic_server.deployed_apps["PMCForcastSystemEAR_7011"]["state"] == "STATE_ACTIVE"
+
+    # 確認 Target 已回存至設定檔
+    updated_prof = client.get(f"/api/profiles/{prof['id']}").json()
+    assert updated_prof["weblogic"]["apTargets"][0]["targets"] == "test1"
+
+    # 2. 再次以 deployAction='auto' 觸發 AP 7011 -> 現已存在，自動轉為 SFTP + Redeploy
+    job2_resp = client.post(
+        "/api/deployments",
+        json={
+            "profileId": prof["id"],
+            "apTargetId": ap_7011_id,
+            "deployAction": "auto",
+        },
+    )
+    assert job2_resp.status_code == 202
+    job2 = wait_for_job_completion(client, job2_resp.json()["jobId"])
+    assert job2["status"] == "SUCCEEDED"
+    assert job2["weblogicRedeploy"]["actionExecuted"] == "redeploy"
+    assert sftp_server.remote_file_path("/upload/PMCForcastSystemEAR_7011.ear").read_bytes() == b"EAR_NEW_AP_BYTES"
+    assert len(mock_weblogic_server.redeploy_calls) == 1
+
+    # 3. 測試新 AP 佈署失敗時自動呼叫 cancelEdit 釋放鎖定
+    mock_weblogic_server.force_deploy_fail = True
+    job3_resp = client.post(
+        "/api/deployments",
+        json={
+            "profileId": prof["id"],
+            "apTargetId": ap_7802_id,
+            "deployAction": "deploy",
+        },
+    )
+    assert job3_resp.status_code == 202
+    job3 = wait_for_job_completion(client, job3_resp.json()["jobId"])
+    assert job3["status"] == "FAILED"
+    assert job3["weblogicRedeploy"]["status"] == "FAILED"
+    assert mock_weblogic_server.cancel_edit_calls == 1
+    assert mock_weblogic_server.edit_locked is False
+
+
+def test_ac54_rest_only_upload_mode_skips_sftp(tmp_path: Path, mock_weblogic_server) -> None:
+    """
+    AC-54: uploadMode='rest_only' 時，允許 remotePath 留空，且免走 SFTP 直接透過 WebLogic REST Multipart 上傳重啟。
+    """
+    from app.weblogic_client import run_weblogic_redeploy
+
+    mock_weblogic_server.deployed_apps["PMCForcastSystemEAR_7015"] = {
+        "targets": [{"identity": ["servers", "test3"]}],
+        "sourcePath": "PMCForcastSystemEAR_7015.ear",
+        "state": "STATE_ACTIVE",
+    }
+
+    base_dir = tmp_path / "ac54_dir"
+    store = ConfigStore(base_dir)
+    store.initialize_and_load()
+
+    def fast_redeploy(**kwargs: Any):
+        kwargs["poll_interval_seconds"] = 0.02
+        return run_weblogic_redeploy(**kwargs)
+
+    jobs = JobManager(store, weblogic_redeploy_runner=fast_redeploy)
+    client = TestClient(create_app(base_dir=base_dir, config_store=store, job_manager=jobs))
+
+    # 故意設定一個無法連線的 SFTP Host，驗證 rest_only 模式完全不走 SFTP
+    srv_id = client.post(
+        "/api/servers",
+        json={
+            "name": "REST Only WL",
+            "host": "192.0.2.1",
+            "port": 22,
+            "username": "nobody",
+            "password": "pw",
+            "weblogic": {
+                "adminUrl": mock_weblogic_server.admin_url,
+                "username": mock_weblogic_server.username,
+                "password": mock_weblogic_server.password,
+                "restVersion": "12.2.1.3.0",
+            },
+        },
+    ).json()["id"]
+
+    ear_file = tmp_path / "PMCForcastSystemEAR.ear"
+    ear_file.write_bytes(b"REST_ONLY_EAR_CONTENT")
+
+    prof = client.post(
+        "/api/profiles",
+        json={
+            "name": "REST Only Profile",
+            "mode": "weblogic",
+            "serverId": srv_id,
+            "weblogic": {
+                "localPath": str(ear_file),
+                "redeployEnabled": True,
+                "uploadMode": "rest_only",
+                "apTargets": [
+                    {
+                        "apCode": "7015",
+                        "remotePath": "",
+                        "appName": "PMCForcastSystemEAR_7015",
+                        "targets": "test3",
+                    }
+                ],
+            },
+        },
+    )
+    assert prof.status_code == 201
+    prof_id = prof.json()["id"]
+
+    dep = client.post("/api/deployments", json={"profileId": prof_id, "deployAction": "redeploy"})
+    assert dep.status_code == 202
+    job = wait_for_job_completion(client, dep.json()["jobId"])
+    assert job["status"] == "SUCCEEDED"
+    assert job["weblogicRedeploy"]["actionExecuted"] == "redeploy_rest"
+    assert len(mock_weblogic_server.redeploy_calls) == 1
+    mp = mock_weblogic_server.redeploy_calls[0]["multipart"]
+    assert mp["filename"] == "PMCForcastSystemEAR_7015.ear"
+    assert mp["fileBytes"] == b"REST_ONLY_EAR_CONTENT"
+    assert mp["model"] == {"targets": ["test3"]}
+
+
+def test_ac55_backward_compatibility_v1_v2_v3_to_v4(tmp_path: Path) -> None:
+    """
+    AC-55: 設定載入、匯出與匯入完整支援 schemaVersion: 4，並向下相容 v1.0.0 (1)、v1.1.0 (2)、v1.2.0 (3) 設定檔。
+    """
+    base_dir = tmp_path / "ac55_dir"
+    client = TestClient(create_app(base_dir=base_dir))
+    pw_b64 = base64.b64encode(b"secret123").decode("ascii")
+
+    # 匯入 v1.2.0 (schemaVersion: 3) 備份檔（不含 jumpHost、uploadMode、autoStartOnDeploy 等 v1.3.0 欄位）
+    v120_backup = {
+        "exportType": "SftpDeployToolConfig",
+        "schemaVersion": 3,
+        "servers": [
+            {
+                "id": "srv-v120",
+                "name": "Legacy v1.2.0 Server",
+                "host": "10.0.0.50",
+                "port": 22,
+                "username": "deploy",
+                "passwordBase64": pw_b64,
+                "weblogic": {
+                    "adminUrl": "http://fa5edapb:7001",
+                    "username": "system",
+                    "passwordBase64": pw_b64,
+                    "restVersion": "12.2.1.3.0",
+                },
+            }
+        ],
+        "deploymentProfiles": [
+            {
+                "id": "prof-v120",
+                "name": "PMCForcastSystem",
+                "mode": "weblogic",
+                "serverId": "srv-v120",
+                "weblogic": {
+                    "localPath": "D:\\Build\\App.ear",
+                    "redeployEnabled": True,
+                    "remotePathTemplate": "/upload/App_{ap}.ear",
+                    "appNameTemplate": "App_{ap}",
+                    "timeoutSeconds": 300,
+                    "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
+                    "requestBodyJson": "",
+                    "apTargets": [
+                        {
+                            "id": "ap-7011",
+                            "apCode": "7011",
+                            "remotePath": "/upload/App_7011.ear",
+                            "appName": "App_7011",
+                            "targets": "",
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+
+    imp_resp = client.post("/api/config/import", json={"mode": "overwrite", "data": v120_backup})
+    assert imp_resp.status_code == 200
+
+    # 驗證自動補齊 jumpHost 與 v1.3.0 weblogic 預設欄位
+    srv_pub = client.get("/api/servers").json()["servers"][0]
+    assert srv_pub["jumpHost"] == {
+        "enabled": False,
+        "jumpServerId": "",
+        "jumpServerName": "",
+        "tunnelWeblogic": False,
+    }
+
+    prof = client.get("/api/profiles/prof-v120").json()
+    assert prof["weblogic"]["uploadMode"] == "auto"
+    assert prof["weblogic"]["autoStartOnDeploy"] is True
+    assert prof["weblogic"]["deployPath"] == "/management/weblogic/{version}/edit/appDeployments"
+
+    # 驗證匯出已升級為 schemaVersion: 4
+    exp = client.get("/api/config/export").json()
+    assert exp["schemaVersion"] == 4
+
 
 
 

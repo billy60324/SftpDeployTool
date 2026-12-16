@@ -18,6 +18,7 @@ from app.models import (
     ProfileMode,
     SUPPORTED_SCHEMA_VERSIONS,
     decode_password_base64,
+    default_server_jump_host_config,
     default_server_weblogic_config,
     encode_password_base64,
     is_profile_using_weblogic_redeploy,
@@ -34,8 +35,10 @@ from app.models import (
     validate_profile_weblogic_mode_block,
     validate_profile_weblogic_redeploy_record,
     validate_remote_path,
+    validate_server_jump_host_record,
     validate_server_record,
     validate_servers_file_data,
+    validate_servers_jump_host_references,
 )
 from app.weblogic_client import tw_now_str
 
@@ -250,9 +253,10 @@ class ConfigStore:
     def list_servers_public(self) -> list[dict[str, Any]]:
         """
         回傳不含密碼與 passwordBase64 的 Server 清單。
-        同時附帶 hasPassword、weblogic 公開資訊與 referencedBy 供前端顯示。
+        同時附帶 hasPassword、weblogic、jumpHost 公開資訊、referencedBy 與 referencedAsJumpBy 供前端顯示。
         """
         with self._lock:
+            srv_name_map = {s["id"]: s["name"] for s in self._servers}
             result: list[dict[str, Any]] = []
             for s in self._servers:
                 refs = [
@@ -260,8 +264,17 @@ class ConfigStore:
                     for p in self._profiles
                     if p["serverId"] == s["id"]
                 ]
+                jump_refs = [
+                    {"id": other["id"], "name": other["name"]}
+                    for other in self._servers
+                    if (other.get("jumpHost") or {}).get("enabled")
+                    and (other.get("jumpHost") or {}).get("jumpServerId") == s["id"]
+                ]
                 wl_raw = s.get("weblogic") or default_server_weblogic_config()
                 wl_configured = is_server_weblogic_configured(wl_raw)
+                jh_raw = s.get("jumpHost") or default_server_jump_host_config()
+                jh_enabled = bool(jh_raw.get("enabled"))
+                jh_srv_id = str(jh_raw.get("jumpServerId") or "") if jh_enabled else ""
                 result.append(
                     {
                         "id": s["id"],
@@ -277,7 +290,14 @@ class ConfigStore:
                             "hasPassword": bool(wl_raw.get("passwordBase64")),
                             "restVersion": wl_raw.get("restVersion", DEFAULT_WEBLOGIC_REST_VERSION),
                         },
+                        "jumpHost": {
+                            "enabled": jh_enabled,
+                            "jumpServerId": jh_srv_id,
+                            "jumpServerName": srv_name_map.get(jh_srv_id, "") if jh_srv_id else "",
+                            "tunnelWeblogic": bool(jh_raw.get("tunnelWeblogic")) if jh_enabled else False,
+                        },
                         "referencedBy": refs,
+                        "referencedAsJumpBy": jump_refs,
                     }
                 )
             return result
@@ -294,22 +314,61 @@ class ConfigStore:
             )
 
     def get_server_with_credentials(self, server_id: str) -> dict[str, Any]:
-        """僅供後端內部執行連線測試或建立工作快照使用，包含解碼後的 SFTP 與 WebLogic 密碼。"""
+        """僅供後端內部執行連線測試或建立工作快照使用，包含解碼後的 SFTP、WebLogic 與跳板機鏈密碼。"""
         with self._lock:
-            for s in self._servers:
-                if s["id"] == server_id:
-                    copied = copy.deepcopy(s)
-                    copied["password"] = decode_password_base64(s["passwordBase64"])
-                    wl = copied.get("weblogic") or default_server_weblogic_config()
-                    wl_pw_b64 = wl.get("passwordBase64", "")
-                    wl["password"] = decode_password_base64(wl_pw_b64) if wl_pw_b64 else ""
-                    copied["weblogic"] = wl
-                    return copied
-            raise AppError(
-                ErrorCode.SERVER_NOT_FOUND,
-                f"找不到指定的 Server：{server_id}",
-                status_code=404,
-            )
+            srv_map = {s["id"]: s for s in self._servers}
+            target = srv_map.get(server_id)
+            if target is None:
+                raise AppError(
+                    ErrorCode.SERVER_NOT_FOUND,
+                    f"找不到指定的 Server：{server_id}",
+                    status_code=404,
+                )
+
+            copied = copy.deepcopy(target)
+            copied["password"] = decode_password_base64(target["passwordBase64"])
+            wl = copied.get("weblogic") or default_server_weblogic_config()
+            wl_pw_b64 = wl.get("passwordBase64", "")
+            wl["password"] = decode_password_base64(wl_pw_b64) if wl_pw_b64 else ""
+            copied["weblogic"] = wl
+
+            jh_cfg = copied.get("jumpHost") or default_server_jump_host_config()
+            copied["jumpHost"] = copy.deepcopy(jh_cfg)
+
+            jump_chain_inner_to_outer: list[dict[str, Any]] = []
+            visited_ids: set[str] = {server_id}
+            cur_jh = jh_cfg
+            while cur_jh.get("enabled") and cur_jh.get("jumpServerId"):
+                hop_id = str(cur_jh["jumpServerId"])
+                if hop_id in visited_ids:
+                    raise AppError(
+                        ErrorCode.CONFIG_INVALID,
+                        "偵測到跳板機循環引用。",
+                        status_code=400,
+                    )
+                visited_ids.add(hop_id)
+                hop_srv = srv_map.get(hop_id)
+                if hop_srv is None:
+                    raise AppError(
+                        ErrorCode.SERVER_NOT_FOUND,
+                        f"找不到設定的跳板機 Server：{hop_id}",
+                        status_code=404,
+                    )
+                jump_chain_inner_to_outer.append(
+                    {
+                        "id": hop_srv["id"],
+                        "name": hop_srv["name"],
+                        "host": hop_srv["host"],
+                        "port": hop_srv["port"],
+                        "username": hop_srv["username"],
+                        "password": decode_password_base64(hop_srv["passwordBase64"]),
+                    }
+                )
+                cur_jh = hop_srv.get("jumpHost") or default_server_jump_host_config()
+
+            # 反轉為從最外層跳板機到最內層跳板機的順序（Local -> Hop1 -> Hop2 -> Target）
+            copied["jumpChain"] = list(reversed(jump_chain_inner_to_outer))
+            return copied
 
     def list_profiles(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -460,6 +519,15 @@ class ConfigStore:
             while new_id in existing_ids:
                 new_id = f"srv-{uuid.uuid4().hex[:8]}"
 
+            if "jumpHost" in payload:
+                jump_host_cfg = validate_server_jump_host_record(payload.get("jumpHost"), srv_id=new_id)
+            elif source_srv is not None:
+                jump_host_cfg = validate_server_jump_host_record(
+                    source_srv.get("jumpHost"), srv_id=new_id
+                )
+            else:
+                jump_host_cfg = default_server_jump_host_config()
+
             new_server = {
                 "id": new_id,
                 "name": name.strip(),
@@ -468,9 +536,11 @@ class ConfigStore:
                 "username": username.strip(),
                 "passwordBase64": password_b64,
                 "weblogic": weblogic_cfg,
+                "jumpHost": jump_host_cfg,
             }
 
             updated_servers = copy.deepcopy(self._servers) + [new_server]
+            validate_servers_jump_host_references(updated_servers)
             atomic_write_json(
                 self.servers_path,
                 {
@@ -555,6 +625,15 @@ class ConfigStore:
                         status_code=400,
                     )
 
+            if "jumpHost" in payload:
+                jump_host_cfg = validate_server_jump_host_record(
+                    payload.get("jumpHost"), srv_id=server_id
+                )
+            else:
+                jump_host_cfg = validate_server_jump_host_record(
+                    current.get("jumpHost"), srv_id=server_id
+                )
+
             updated_record = {
                 "id": server_id,
                 "name": name.strip(),
@@ -563,10 +642,12 @@ class ConfigStore:
                 "username": username.strip(),
                 "passwordBase64": password_b64,
                 "weblogic": weblogic_cfg,
+                "jumpHost": jump_host_cfg,
             }
 
             updated_servers = copy.deepcopy(self._servers)
             updated_servers[target_idx] = updated_record
+            validate_servers_jump_host_references(updated_servers)
 
             atomic_write_json(
                 self.servers_path,
@@ -649,13 +730,29 @@ class ConfigStore:
                 for p in self._profiles
                 if p["serverId"] == server_id
             ]
-            if referencing_profiles:
-                ref_names = "、".join(f"{p['name']} ({p['id']})" for p in referencing_profiles)
+            referencing_jump_servers = [
+                {"id": s["id"], "name": s["name"]}
+                for s in self._servers
+                if s["id"] != server_id
+                and (s.get("jumpHost") or {}).get("enabled")
+                and (s.get("jumpHost") or {}).get("jumpServerId") == server_id
+            ]
+            if referencing_profiles or referencing_jump_servers:
+                reasons: list[str] = []
+                if referencing_profiles:
+                    prof_names = "、".join(f"{p['name']} ({p['id']})" for p in referencing_profiles)
+                    reasons.append(f"佈署設定（{prof_names}）")
+                if referencing_jump_servers:
+                    srv_names = "、".join(f"{s['name']} ({s['id']})" for s in referencing_jump_servers)
+                    reasons.append(f"跳板連線目標 Server（{srv_names}）")
                 raise AppError(
                     ErrorCode.SERVER_IN_USE,
-                    f"此 Server 正被以下佈署設定引用，無法刪除：{ref_names}",
+                    f"此 Server 正被以下項目引用，無法刪除：{'、'.join(reasons)}",
                     status_code=409,
-                    details={"referencedBy": referencing_profiles},
+                    details={
+                        "referencedBy": referencing_profiles,
+                        "referencedAsJumpBy": referencing_jump_servers,
+                    },
                 )
 
             updated_servers = copy.deepcopy(self._servers)
@@ -950,6 +1047,56 @@ class ConfigStore:
             self._profiles = reordered
             return self.list_profiles()
 
+    def update_profile_ap_target_targets(
+        self,
+        profile_id: str,
+        ap_target_id: str,
+        targets: str,
+    ) -> dict[str, Any]:
+        """更新 WebLogic 模式佈署設定中單一 AP 的 targets 並原子保存 (SPEC v1.3.0 5.2)。"""
+        clean_targets = (targets or "").strip()
+        with self._lock:
+            target_idx: Optional[int] = None
+            for idx, p in enumerate(self._profiles):
+                if p["id"] == profile_id:
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                raise AppError(
+                    ErrorCode.PROFILE_NOT_FOUND,
+                    f"找不到指定的佈署設定：{profile_id}",
+                    status_code=404,
+                )
+
+            updated_profiles = copy.deepcopy(self._profiles)
+            prof = updated_profiles[target_idx]
+            if prof.get("mode") != ProfileMode.WEBLOGIC:
+                return copy.deepcopy(prof)
+
+            ap_list = (prof.get("weblogic") or {}).get("apTargets", [])
+            found_ap = False
+            for ap in ap_list:
+                if ap.get("id") == ap_target_id:
+                    ap["targets"] = clean_targets
+                    found_ap = True
+                    break
+            if not found_ap:
+                raise AppError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"找不到指定的目標 AP：{ap_target_id}",
+                    status_code=400,
+                )
+
+            atomic_write_json(
+                self.deployments_path,
+                {
+                    "schemaVersion": CURRENT_SCHEMA_VERSION,
+                    "deploymentProfiles": updated_profiles,
+                },
+            )
+            self._profiles = updated_profiles
+            return copy.deepcopy(prof)
+
     def delete_profile(self, profile_id: str) -> None:
         """刪除佈署設定。"""
         with self._lock:
@@ -1059,6 +1206,8 @@ class ConfigStore:
                         srv_order.append(srv["id"])
                     merged_srv_map[srv["id"]] = srv
                 final_servers = [merged_srv_map[sid] for sid in srv_order]
+
+            validate_servers_jump_host_references(final_servers)
 
             valid_srv_ids = {s["id"] for s in final_servers}
             wl_configured_srv_ids = {

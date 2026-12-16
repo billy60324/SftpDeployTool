@@ -1,8 +1,10 @@
-"""管理背景佈署工作、單一工作鎖定、單選 AP 快照、斷線重連、WebLogic Redeploy、啟動復原與分頁歷史查詢 (SPEC v1.2.0)。"""
+"""管理背景佈署工作、跳板機通道、單選 AP 智慧佈署快照、WebLogic Redeploy/Deploy&Start、啟動復原與分頁歷史查詢 (SPEC v1.3.0)。"""
 
 from __future__ import annotations
 
 import copy
+import os
+import posixpath
 import threading
 import uuid
 from datetime import datetime
@@ -12,16 +14,28 @@ from typing import Any, Callable, Optional
 from app.errors import AppError, ErrorCode
 from app.models import (
     CURRENT_SCHEMA_VERSION,
+    DEFAULT_WEBLOGIC_DEPLOY_PATH,
     DEFAULT_WEBLOGIC_REDEPLOY_PATH,
     DEFAULT_WEBLOGIC_REST_VERSION,
+    DEFAULT_WEBLOGIC_START_PATH,
     DEFAULT_WEBLOGIC_TIMEOUT_SECONDS,
     ProfileMode,
+    WeblogicDeployAction,
+    WeblogicUploadMode,
     default_profile_weblogic_redeploy_config,
+    default_server_jump_host_config,
     default_server_weblogic_config,
 )
 from app.sftp_client import SftpSession
 from app.storage import ConfigStore, atomic_write_json, read_json_file
-from app.weblogic_client import TW_TZ, run_weblogic_redeploy, tw_now_str
+from app.weblogic_client import (
+    TW_TZ,
+    WeblogicRedeployResult,
+    inspect_weblogic_app,
+    run_weblogic_deploy_and_start,
+    run_weblogic_redeploy,
+    tw_now_str,
+)
 
 
 def generate_job_id() -> str:
@@ -68,6 +82,10 @@ def _default_job_weblogic_snapshot() -> dict[str, Any]:
         "adminUrl": "",
         "appName": "",
         "targets": "",
+        "uploadMode": WeblogicUploadMode.AUTO,
+        "actionRequested": WeblogicDeployAction.REDEPLOY,
+        "actionExecuted": "",
+        "autoStartOnDeploy": True,
         "startedAt": None,
         "finishedAt": None,
         "error": None,
@@ -75,19 +93,39 @@ def _default_job_weblogic_snapshot() -> dict[str, Any]:
     }
 
 
+def _default_wl_inspector_existing(**_kwargs: Any) -> dict[str, Any]:
+    """當測試僅注入自訂 weblogic_redeploy_runner 時，預設視為既有 AP 以維持既有測試相容性。"""
+    return {
+        "exists": True,
+        "appName": _kwargs.get("app_name", ""),
+        "state": None,
+        "currentTargets": [],
+        "recommendedAction": WeblogicDeployAction.REDEPLOY,
+    }
+
+
 class JobManager:
-    """管理單一背景佈署工作、快照執行、WebLogic Redeploy 與歷史紀錄。"""
+    """管理單一背景佈署工作、快照執行、SSH 跳板通道、WebLogic Redeploy/Deploy 與歷史紀錄。"""
 
     def __init__(
         self,
         config_store: ConfigStore,
         sftp_session_factory: Optional[Callable[..., SftpSession]] = None,
         weblogic_redeploy_runner: Optional[Callable[..., Any]] = None,
+        weblogic_inspector: Optional[Callable[..., dict[str, Any]]] = None,
+        weblogic_deploy_runner: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.config_store = config_store
         self.logs_dir: Path = config_store.logs_dir
         self._sftp_session_factory = sftp_session_factory or SftpSession
         self._weblogic_redeploy_runner = weblogic_redeploy_runner or run_weblogic_redeploy
+        if weblogic_inspector is not None:
+            self._weblogic_inspector = weblogic_inspector
+        elif weblogic_redeploy_runner is not None and weblogic_deploy_runner is None:
+            self._weblogic_inspector = _default_wl_inspector_existing
+        else:
+            self._weblogic_inspector = inspect_weblogic_app
+        self._weblogic_deploy_runner = weblogic_deploy_runner or run_weblogic_deploy_and_start
 
         self._lock = threading.RLock()
         self._active_job: Optional[dict[str, Any]] = None
@@ -201,16 +239,45 @@ class JobManager:
         self,
         profile_id: str,
         ap_target_id: Optional[str] = None,
+        deploy_action: str = WeblogicDeployAction.REDEPLOY,
+        targets_override: Optional[str] = None,
+        save_target_to_profile: bool = False,
     ) -> dict[str, Any]:
         """
-        依 SPEC v1.2.0 6.2 建立工作並啟動背景執行緒：
-        - standard 模式：依 files 清單逐檔執行上傳。
-        - weblogic 模式：單選其中 1 個 AP 目標 (apTargetId)，僅上傳至該 AP 並依共用 redeployEnabled 決定是否重啟。
+        依 SPEC v1.2.0 6.2 & v1.3.0 5.2 建立工作並啟動背景執行緒：
+        - standard 模式：依 files 清單逐檔執行上傳（支援 SSH 跳板機）。
+        - weblogic 模式：單選其中 1 個 AP 目標 (apTargetId)，依 deployAction (auto/redeploy/deploy) 與 uploadMode 執行。
         """
         if not isinstance(profile_id, str) or not profile_id.strip():
             raise AppError(
                 ErrorCode.CONFIG_INVALID,
                 "profileId 為必填字串。",
+                status_code=400,
+            )
+
+        if deploy_action is None or deploy_action == "":
+            clean_action = WeblogicDeployAction.REDEPLOY
+        elif not isinstance(deploy_action, str) or deploy_action.strip() not in WeblogicDeployAction.ALL:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                "deployAction 僅支援 'auto'、'redeploy' 或 'deploy'。",
+                status_code=400,
+            )
+        else:
+            clean_action = deploy_action.strip()
+
+        if targets_override is not None and not isinstance(targets_override, str):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                "targetsOverride 必須為字串。",
+                status_code=400,
+            )
+        clean_targets_override = (targets_override or "").strip()
+
+        if not isinstance(save_target_to_profile, bool):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                "saveTargetToProfile 必須為布林值。",
                 status_code=400,
             )
 
@@ -230,6 +297,8 @@ class JobManager:
             profile = self.config_store.get_profile(profile_id.strip())
             server_with_cred = self.config_store.get_server_with_credentials(profile["serverId"])
             wl_srv_cfg = server_with_cred.get("weblogic") or default_server_weblogic_config()
+            jh_cfg = server_with_cred.get("jumpHost") or default_server_jump_host_config()
+            jump_chain = server_with_cred.get("jumpChain") or []
 
             mode = profile.get("mode", ProfileMode.STANDARD)
             selected_ap_snapshot: Optional[dict[str, Any]] = None
@@ -273,6 +342,16 @@ class JobManager:
                     )
 
                 wl_enabled = bool(wl_block.get("redeployEnabled", False))
+                upload_mode = wl_block.get("uploadMode", WeblogicUploadMode.AUTO)
+                auto_start_on_deploy = bool(wl_block.get("autoStartOnDeploy", True))
+
+                if not wl_enabled and clean_action == WeblogicDeployAction.DEPLOY:
+                    raise AppError(
+                        ErrorCode.CONFIG_INVALID,
+                        "此佈署設定未啟用 WebLogic 自動重啟 / 佈署開關，無法執行新 AP 首次佈署。",
+                        status_code=400,
+                    )
+
                 if wl_enabled:
                     if (
                         not wl_srv_cfg.get("adminUrl")
@@ -281,15 +360,53 @@ class JobManager:
                     ):
                         raise AppError(
                             ErrorCode.WEBLOGIC_NOT_CONFIGURED,
-                            "此佈署設定已啟用 WebLogic Redeploy，但目標 Server 尚未完整設定 WebLogic Admin 連線資訊。",
+                            "此佈署設定已啟用 WebLogic Redeploy / Deploy，但目標 Server 尚未完整設定 WebLogic Admin 連線資訊。",
                             status_code=400,
                         )
+
+                effective_targets = (
+                    clean_targets_override
+                    if clean_targets_override
+                    else str(selected_ap.get("targets") or "").strip()
+                )
+                if wl_enabled and clean_action == WeblogicDeployAction.DEPLOY and not effective_targets:
+                    raise AppError(
+                        ErrorCode.CONFIG_INVALID,
+                        f"新 AP ({selected_ap.get('appName') or selected_ap['apCode']}) 首次佈署必須指定部署目標 (targets)，例如 test1 或 PC01。",
+                        status_code=400,
+                    )
+
+                if save_target_to_profile and clean_targets_override:
+                    self.config_store.update_profile_ap_target_targets(
+                        profile["id"],
+                        selected_ap["id"],
+                        clean_targets_override,
+                    )
+
+                raw_remote_path = str(selected_ap.get("remotePath") or "").strip()
+                if (
+                    clean_action == WeblogicDeployAction.REDEPLOY
+                    and upload_mode == WeblogicUploadMode.AUTO
+                    and not raw_remote_path
+                ):
+                    raise AppError(
+                        ErrorCode.CONFIG_INVALID,
+                        f"AP ({selected_ap['apCode']}) 採用 SFTP 上傳模式時，remotePath 不得為空。",
+                        status_code=400,
+                    )
+
+                display_remote_path = (
+                    raw_remote_path
+                    if raw_remote_path
+                    else f"(WebLogic REST 上傳: {selected_ap.get('appName') or selected_ap['apCode']})"
+                )
 
                 files_snapshot.append(
                     {
                         "id": selected_ap["id"],
                         "localPath": wl_block["localPath"],
-                        "remotePath": selected_ap["remotePath"],
+                        "remotePath": display_remote_path,
+                        "rawRemotePath": raw_remote_path,
                         "sizeBytes": None,
                         "status": FileStatus.PENDING,
                         "startedAt": None,
@@ -302,6 +419,7 @@ class JobManager:
                     "id": selected_ap["id"],
                     "apCode": selected_ap["apCode"],
                     "appName": selected_ap.get("appName", ""),
+                    "targets": effective_targets,
                     "redeployEnabled": wl_enabled,
                 }
 
@@ -312,9 +430,15 @@ class JobManager:
                     "restVersion": wl_srv_cfg.get("restVersion", DEFAULT_WEBLOGIC_REST_VERSION) if wl_enabled else "",
                     "username": wl_srv_cfg.get("username", "") if wl_enabled else "",
                     "appName": selected_ap.get("appName", "") if wl_enabled else "",
-                    "targets": selected_ap.get("targets", "") if wl_enabled else "",
+                    "targets": effective_targets if wl_enabled else "",
+                    "uploadMode": upload_mode,
+                    "actionRequested": clean_action if wl_enabled else "",
+                    "actionExecuted": "",
+                    "autoStartOnDeploy": auto_start_on_deploy,
                     "timeoutSeconds": wl_block.get("timeoutSeconds", DEFAULT_WEBLOGIC_TIMEOUT_SECONDS),
                     "redeployPath": wl_block.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH),
+                    "deployPath": wl_block.get("deployPath", DEFAULT_WEBLOGIC_DEPLOY_PATH),
+                    "startPath": wl_block.get("startPath", DEFAULT_WEBLOGIC_START_PATH),
                     "requestBodyJson": wl_block.get("requestBodyJson", ""),
                     "startedAt": None,
                     "finishedAt": None,
@@ -362,8 +486,14 @@ class JobManager:
                     "username": wl_srv_cfg.get("username", "") if wl_enabled else "",
                     "appName": legacy_wl_cfg.get("appName", "") if wl_enabled else "",
                     "targets": legacy_wl_cfg.get("targets", "") if wl_enabled else "",
+                    "uploadMode": WeblogicUploadMode.AUTO,
+                    "actionRequested": WeblogicDeployAction.REDEPLOY if wl_enabled else "",
+                    "actionExecuted": "",
+                    "autoStartOnDeploy": True,
                     "timeoutSeconds": legacy_wl_cfg.get("timeoutSeconds", DEFAULT_WEBLOGIC_TIMEOUT_SECONDS),
                     "redeployPath": legacy_wl_cfg.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH),
+                    "deployPath": DEFAULT_WEBLOGIC_DEPLOY_PATH,
+                    "startPath": DEFAULT_WEBLOGIC_START_PATH,
                     "requestBodyJson": legacy_wl_cfg.get("requestBodyJson", ""),
                     "startedAt": None,
                     "finishedAt": None,
@@ -374,7 +504,14 @@ class JobManager:
             job_id = generate_job_id()
             created_at = tw_now_str()
 
-            # 敏感登入資訊 (password / passwordBase64) 絕不寫入工作紀錄
+            jump_summary = {
+                "enabled": bool(jh_cfg.get("enabled")),
+                "jumpServerId": str(jh_cfg.get("jumpServerId") or "") if jh_cfg.get("enabled") else "",
+                "jumpServerName": " → ".join(h["name"] for h in jump_chain) if (jh_cfg.get("enabled") and jump_chain) else "",
+                "tunnelWeblogic": bool(jh_cfg.get("tunnelWeblogic")) if jh_cfg.get("enabled") else False,
+            }
+
+            # 敏感登入資訊 (password / passwordBase64 / jumpChain 密碼) 絕不寫入工作紀錄
             job_record: dict[str, Any] = {
                 "schemaVersion": CURRENT_SCHEMA_VERSION,
                 "jobId": job_id,
@@ -388,6 +525,7 @@ class JobManager:
                     "host": server_with_cred["host"],
                     "port": server_with_cred["port"],
                     "username": server_with_cred["username"],
+                    "jumpHost": jump_summary,
                 },
                 "createdAt": created_at,
                 "startedAt": None,
@@ -417,10 +555,18 @@ class JobManager:
 
             sftp_password_plain = server_with_cred["password"]
             wl_password_plain = wl_srv_cfg.get("password", "")
+            jump_hops_plain = jump_chain if jh_cfg.get("enabled") else []
+            tunnel_weblogic_flag = bool(jh_cfg.get("enabled") and jh_cfg.get("tunnelWeblogic"))
 
             worker = threading.Thread(
                 target=self._run_deployment_worker,
-                args=(job_id, sftp_password_plain, wl_password_plain),
+                args=(
+                    job_id,
+                    sftp_password_plain,
+                    wl_password_plain,
+                    jump_hops_plain,
+                    tunnel_weblogic_flag,
+                ),
                 name=f"DeployWorker-{job_id}",
                 daemon=True,
             )
@@ -478,6 +624,8 @@ class JobManager:
         job_id: str,
         sftp_password_plain: str,
         wl_password_plain: str = "",
+        jump_hops_plain: Optional[list[dict[str, Any]]] = None,
+        tunnel_weblogic: bool = False,
     ) -> None:
         session: Optional[SftpSession] = None
         try:
@@ -487,10 +635,221 @@ class JobManager:
                 self._active_job["status"] = JobStatus.RUNNING
                 self._active_job["startedAt"] = tw_now_str()
                 server_info = copy.deepcopy(self._active_job["server"])
+                job_mode = self._active_job.get("mode", ProfileMode.STANDARD)
                 total_files = len(self._active_job["files"])
+                wl_snap = copy.deepcopy(
+                    self._active_job.get("weblogicRedeploy") or _default_job_weblogic_snapshot()
+                )
 
             self._try_persist_active_job()
 
+            sftp_jump_hops = jump_hops_plain if jump_hops_plain else None
+            wl_jump_hops = jump_hops_plain if (jump_hops_plain and tunnel_weblogic) else None
+
+            wl_enabled = bool(wl_snap.get("enabled", False))
+            upload_mode = wl_snap.get("uploadMode", WeblogicUploadMode.AUTO)
+            action_requested = wl_snap.get("actionRequested", WeblogicDeployAction.REDEPLOY)
+
+            def _on_wl_log(log_entry: dict[str, str]) -> None:
+                with self._lock:
+                    if self._active_job is not None and self._active_job["jobId"] == job_id:
+                        self._active_job["weblogicRedeploy"]["logs"].append(log_entry)
+                self._try_persist_active_job()
+
+            # 若為 weblogic 模式且啟用自動化，先判定本次實際執行動作 (redeploy vs deploy)
+            effective_action = WeblogicDeployAction.REDEPLOY
+            if job_mode == ProfileMode.WEBLOGIC and wl_enabled:
+                if action_requested == WeblogicDeployAction.AUTO:
+                    try:
+                        inspect_kwargs: dict[str, Any] = {
+                            "admin_url": wl_snap.get("adminUrl", ""),
+                            "username": wl_snap.get("username", ""),
+                            "password": wl_password_plain,
+                            "rest_version": wl_snap.get("restVersion", DEFAULT_WEBLOGIC_REST_VERSION),
+                            "app_name": wl_snap.get("appName", ""),
+                        }
+                        if wl_jump_hops:
+                            inspect_kwargs["jump_hops"] = wl_jump_hops
+                        inspect_res = self._weblogic_inspector(**inspect_kwargs)
+                        effective_action = (
+                            WeblogicDeployAction.REDEPLOY
+                            if inspect_res.get("exists")
+                            else WeblogicDeployAction.DEPLOY
+                        )
+                    except AppError as insp_err:
+                        now_err = tw_now_str()
+                        with self._lock:
+                            if self._active_job is not None and self._active_job["jobId"] == job_id:
+                                for f_item in self._active_job["files"]:
+                                    f_item["status"] = FileStatus.FAILED
+                                    f_item["startedAt"] = f_item["startedAt"] or now_err
+                                    f_item["finishedAt"] = now_err
+                                    f_item["error"] = {
+                                        "code": insp_err.code,
+                                        "message": f"偵測 WebLogic AP 狀態失敗：{insp_err.message}",
+                                    }
+                                wl_state = self._active_job["weblogicRedeploy"]
+                                wl_state["status"] = WeblogicStatus.FAILED
+                                wl_state["startedAt"] = now_err
+                                wl_state["finishedAt"] = now_err
+                                wl_state["error"] = {"code": insp_err.code, "message": insp_err.message}
+                                wl_state["logs"].append(
+                                    {"time": now_err, "level": "err", "message": insp_err.message}
+                                )
+                                self._recalculate_counts(self._active_job)
+                                self._active_job["status"] = JobStatus.FAILED
+                                self._active_job["finishedAt"] = now_err
+                        self._try_persist_active_job()
+                        return
+                else:
+                    effective_action = action_requested
+
+            # 分支 A：純 WebLogic REST 執行（新 AP 首次佈署，或 rest_only 模式下的 Redeploy）
+            use_rest_only_flow = (
+                job_mode == ProfileMode.WEBLOGIC
+                and wl_enabled
+                and (effective_action == WeblogicDeployAction.DEPLOY or upload_mode == WeblogicUploadMode.REST_ONLY)
+            )
+
+            if use_rest_only_flow:
+                with self._lock:
+                    if self._active_job is None or self._active_job["jobId"] != job_id:
+                        return
+                    f_entry = self._active_job["files"][0]
+                    local_path = f_entry["localPath"]
+                    raw_remote_path = f_entry.get("rawRemotePath", "")
+                    now_start = tw_now_str()
+                    f_entry["status"] = FileStatus.UPLOADING
+                    f_entry["startedAt"] = now_start
+                    wl_state = self._active_job["weblogicRedeploy"]
+                    wl_state["status"] = WeblogicStatus.RUNNING
+                    wl_state["startedAt"] = now_start
+                    wl_state["actionExecuted"] = (
+                        "deploy_and_start"
+                        if effective_action == WeblogicDeployAction.DEPLOY and wl_snap.get("autoStartOnDeploy", True)
+                        else (
+                            "deploy"
+                            if effective_action == WeblogicDeployAction.DEPLOY
+                            else "redeploy_rest"
+                        )
+                    )
+                self._try_persist_active_job()
+
+                # 檢查本機檔案
+                if not os.path.exists(local_path) or not os.path.isfile(local_path):
+                    err_code = (
+                        ErrorCode.LOCAL_FILE_NOT_FOUND
+                        if not os.path.exists(local_path)
+                        else ErrorCode.LOCAL_PATH_NOT_FILE
+                    )
+                    err_msg = (
+                        "本機來源檔案不存在。"
+                        if err_code == ErrorCode.LOCAL_FILE_NOT_FOUND
+                        else "本機來源路徑不是一般檔案。"
+                    )
+                    now_fail = tw_now_str()
+                    with self._lock:
+                        if self._active_job is not None and self._active_job["jobId"] == job_id:
+                            f_entry = self._active_job["files"][0]
+                            f_entry["status"] = FileStatus.FAILED
+                            f_entry["finishedAt"] = now_fail
+                            f_entry["error"] = {"code": err_code, "message": err_msg}
+                            wl_state = self._active_job["weblogicRedeploy"]
+                            wl_state["status"] = WeblogicStatus.FAILED
+                            wl_state["finishedAt"] = now_fail
+                            wl_state["error"] = {"code": err_code, "message": err_msg}
+                            wl_state["logs"].append({"time": now_fail, "level": "err", "message": err_msg})
+                            self._recalculate_counts(self._active_job)
+                            self._active_job["status"] = JobStatus.FAILED
+                            self._active_job["finishedAt"] = now_fail
+                    self._try_persist_active_job()
+                    return
+
+                file_size = os.path.getsize(local_path)
+
+                if effective_action == WeblogicDeployAction.DEPLOY:
+                    deploy_kwargs: dict[str, Any] = {
+                        "admin_url": wl_snap.get("adminUrl", ""),
+                        "username": wl_snap.get("username", ""),
+                        "password": wl_password_plain,
+                        "rest_version": wl_snap.get("restVersion", DEFAULT_WEBLOGIC_REST_VERSION),
+                        "app_name": wl_snap.get("appName", ""),
+                        "local_file_path": local_path,
+                        "targets": wl_snap.get("targets", ""),
+                        "remote_path_hint": raw_remote_path,
+                        "auto_start": bool(wl_snap.get("autoStartOnDeploy", True)),
+                        "timeout_seconds": int(
+                            wl_snap.get("timeoutSeconds") or DEFAULT_WEBLOGIC_TIMEOUT_SECONDS
+                        ),
+                        "deploy_path": wl_snap.get("deployPath", DEFAULT_WEBLOGIC_DEPLOY_PATH),
+                        "start_path": wl_snap.get("startPath", DEFAULT_WEBLOGIC_START_PATH),
+                        "request_body_json": wl_snap.get("requestBodyJson", ""),
+                        "on_log_callback": _on_wl_log,
+                    }
+                    if wl_jump_hops:
+                        deploy_kwargs["jump_hops"] = wl_jump_hops
+                    wl_res = self._weblogic_deploy_runner(**deploy_kwargs)
+                else:
+                    upload_filename = (
+                        posixpath.basename(raw_remote_path)
+                        if raw_remote_path
+                        else f"{wl_snap.get('appName') or 'app'}{os.path.splitext(local_path)[1] or '.ear'}"
+                    )
+                    redeploy_kwargs: dict[str, Any] = {
+                        "admin_url": wl_snap.get("adminUrl", ""),
+                        "username": wl_snap.get("username", ""),
+                        "password": wl_password_plain,
+                        "rest_version": wl_snap.get("restVersion", DEFAULT_WEBLOGIC_REST_VERSION),
+                        "app_name": wl_snap.get("appName", ""),
+                        "targets": wl_snap.get("targets", ""),
+                        "timeout_seconds": int(
+                            wl_snap.get("timeoutSeconds") or DEFAULT_WEBLOGIC_TIMEOUT_SECONDS
+                        ),
+                        "redeploy_path": wl_snap.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH),
+                        "request_body_json": wl_snap.get("requestBodyJson", ""),
+                        "on_log_callback": _on_wl_log,
+                        "local_file_path": local_path,
+                        "upload_filename": upload_filename,
+                    }
+                    if wl_jump_hops:
+                        redeploy_kwargs["jump_hops"] = wl_jump_hops
+                    wl_res = self._weblogic_redeploy_runner(**redeploy_kwargs)
+
+                now_done = tw_now_str()
+                with self._lock:
+                    if self._active_job is not None and self._active_job["jobId"] == job_id:
+                        f_entry = self._active_job["files"][0]
+                        f_entry["sizeBytes"] = file_size
+                        f_entry["finishedAt"] = now_done
+                        wl_state = self._active_job["weblogicRedeploy"]
+                        wl_state["finishedAt"] = now_done
+                        if wl_res.logs:
+                            wl_state["logs"] = wl_res.logs
+
+                        if wl_res.succeeded:
+                            f_entry["status"] = FileStatus.SUCCEEDED
+                            f_entry["error"] = None
+                            wl_state["status"] = WeblogicStatus.SUCCEEDED
+                            wl_state["error"] = None
+                            self._active_job["status"] = JobStatus.SUCCEEDED
+                        else:
+                            err_obj = {
+                                "code": wl_res.error_code or ErrorCode.WEBLOGIC_DEPLOY_FAILED,
+                                "message": wl_res.error_message or "WebLogic REST 佈署失敗。",
+                            }
+                            f_entry["status"] = FileStatus.FAILED
+                            f_entry["error"] = err_obj
+                            wl_state["status"] = WeblogicStatus.FAILED
+                            wl_state["error"] = err_obj
+                            self._active_job["status"] = JobStatus.FAILED
+
+                        self._recalculate_counts(self._active_job)
+                        self._active_job["finishedAt"] = now_done
+
+                self._try_persist_active_job()
+                return
+
+            # 分支 B：既有 SFTP 上傳（支援跳板機）+ 選配 WebLogic Redeploy
             needs_reconnect = False
 
             for idx in range(total_files):
@@ -503,8 +862,6 @@ class JobManager:
                     f_entry["status"] = FileStatus.UPLOADING
                     f_entry["startedAt"] = tw_now_str()
                 self._try_persist_active_job()
-
-                import os
 
                 if not os.path.exists(local_path):
                     with self._lock:
@@ -537,12 +894,15 @@ class JobManager:
                         session.close()
                         session = None
 
-                    session = self._sftp_session_factory(
-                        host=server_info["host"],
-                        port=server_info["port"],
-                        username=server_info["username"],
-                        password=sftp_password_plain,
-                    )
+                    session_kwargs: dict[str, Any] = {
+                        "host": server_info["host"],
+                        "port": server_info["port"],
+                        "username": server_info["username"],
+                        "password": sftp_password_plain,
+                    }
+                    if sftp_jump_hops:
+                        session_kwargs["jump_hops"] = sftp_jump_hops
+                    session = self._sftp_session_factory(**session_kwargs)
                     try:
                         session.connect()
                         needs_reconnect = False
@@ -614,28 +974,26 @@ class JobManager:
                         if self._active_job is not None and self._active_job["jobId"] == job_id:
                             self._active_job["weblogicRedeploy"]["status"] = WeblogicStatus.RUNNING
                             self._active_job["weblogicRedeploy"]["startedAt"] = tw_now_str()
+                            self._active_job["weblogicRedeploy"]["actionExecuted"] = "redeploy"
                     self._try_persist_active_job()
 
-                    def _on_wl_log(log_entry: dict[str, str]) -> None:
-                        with self._lock:
-                            if self._active_job is not None and self._active_job["jobId"] == job_id:
-                                self._active_job["weblogicRedeploy"]["logs"].append(log_entry)
-                        self._try_persist_active_job()
-
-                    wl_res = self._weblogic_redeploy_runner(
-                        admin_url=wl_snap.get("adminUrl", ""),
-                        username=wl_snap.get("username", ""),
-                        password=wl_password_plain,
-                        rest_version=wl_snap.get("restVersion", DEFAULT_WEBLOGIC_REST_VERSION),
-                        app_name=wl_snap.get("appName", ""),
-                        targets=wl_snap.get("targets", ""),
-                        timeout_seconds=int(
+                    wl_call_kwargs: dict[str, Any] = {
+                        "admin_url": wl_snap.get("adminUrl", ""),
+                        "username": wl_snap.get("username", ""),
+                        "password": wl_password_plain,
+                        "rest_version": wl_snap.get("restVersion", DEFAULT_WEBLOGIC_REST_VERSION),
+                        "app_name": wl_snap.get("appName", ""),
+                        "targets": wl_snap.get("targets", ""),
+                        "timeout_seconds": int(
                             wl_snap.get("timeoutSeconds") or DEFAULT_WEBLOGIC_TIMEOUT_SECONDS
                         ),
-                        redeploy_path=wl_snap.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH),
-                        request_body_json=wl_snap.get("requestBodyJson", ""),
-                        on_log_callback=_on_wl_log,
-                    )
+                        "redeploy_path": wl_snap.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH),
+                        "request_body_json": wl_snap.get("requestBodyJson", ""),
+                        "on_log_callback": _on_wl_log,
+                    }
+                    if wl_jump_hops:
+                        wl_call_kwargs["jump_hops"] = wl_jump_hops
+                    wl_res = self._weblogic_redeploy_runner(**wl_call_kwargs)
 
                     wl_succeeded = bool(wl_res.succeeded)
                     with self._lock:
@@ -845,6 +1203,7 @@ class JobManager:
                     "enabled": bool(wl_obj.get("enabled", False)),
                     "status": wl_obj.get("status", WeblogicStatus.DISABLED),
                     "appName": wl_obj.get("appName", ""),
+                    "actionExecuted": wl_obj.get("actionExecuted", ""),
                 },
             }
             items.append(summary)

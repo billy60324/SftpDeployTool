@@ -1,5 +1,5 @@
 """
-自動化打包腳本：使用 PyInstaller (--onedir) 建置免安裝 Windows x64 交付包 (SPEC v1.2.0)。
+自動化打包腳本：使用 PyInstaller (--onedir) 建置免安裝 Windows x64 交付包 (SPEC v1.3.0)。
 產出位置：release/SftpDeployTool/
 """
 
@@ -88,17 +88,17 @@ def build_release() -> None:
     release_root.mkdir(parents=True, exist_ok=True)
     shutil.copytree(dist_dir / "SftpDeployTool", target_pkg_dir)
 
-    # 建立初始設定檔與 logs/deployments 目錄 (schemaVersion: 3)
+    # 建立初始設定檔與 logs/deployments 目錄 (schemaVersion: 4)
     (target_pkg_dir / "appsettings.json").write_text(
-        json.dumps({"schemaVersion": 3, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 4, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (target_pkg_dir / "servers.json").write_text(
-        json.dumps({"schemaVersion": 3, "servers": []}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 4, "servers": []}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (target_pkg_dir / "deployments.json").write_text(
-        json.dumps({"schemaVersion": 3, "deploymentProfiles": []}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 4, "deploymentProfiles": []}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (target_pkg_dir / "logs" / "deployments").mkdir(parents=True, exist_ok=True)
@@ -110,20 +110,39 @@ def build_release() -> None:
     examples_dir = target_pkg_dir / "examples"
     examples_dir.mkdir(parents=True, exist_ok=True)
     (examples_dir / "appsettings.example.json").write_text(
-        json.dumps({"schemaVersion": 3, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schemaVersion": 4, "httpPort": 18080}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
     (examples_dir / "servers.example.json").write_text(
         json.dumps(
             {
-                "schemaVersion": 3,
+                "schemaVersion": 4,
                 "servers": [
                     {
-                        "id": "server-test-01",
-                        "name": "測試 WebLogic Server 01",
-                        "host": "192.168.10.50",
+                        "id": "srv-jump-fa5edldt",
+                        "name": "FA5EDLDT (SSH 跳板機)",
+                        "host": "fa5edldt",
                         "port": 22,
                         "username": "deploy",
+                        "passwordBase64": "dGVzdC1wYXNzd29yZA==",
+                        "weblogic": {
+                            "adminUrl": "",
+                            "username": "",
+                            "passwordBase64": "",
+                            "restVersion": "12.2.1.3.0",
+                        },
+                        "jumpHost": {
+                            "enabled": False,
+                            "jumpServerId": "",
+                            "tunnelWeblogic": False,
+                        },
+                    },
+                    {
+                        "id": "server-test-01",
+                        "name": "FA5EDAPB (WebLogic AP Server)",
+                        "host": "fa5edapb",
+                        "port": 22,
+                        "username": "weblogic",
                         "passwordBase64": "dGVzdC1wYXNzd29yZA==",
                         "weblogic": {
                             "adminUrl": "http://fa5edapb:7001",
@@ -131,7 +150,12 @@ def build_release() -> None:
                             "passwordBase64": "aWFtdGVzdGluZzEyMw==",
                             "restVersion": "12.2.1.3.0",
                         },
-                    }
+                        "jumpHost": {
+                            "enabled": True,
+                            "jumpServerId": "srv-jump-fa5edldt",
+                            "tunnelWeblogic": False,
+                        },
+                    },
                 ],
             },
             ensure_ascii=False,
@@ -143,7 +167,7 @@ def build_release() -> None:
     (examples_dir / "deployments.example.json").write_text(
         json.dumps(
             {
-                "schemaVersion": 3,
+                "schemaVersion": 4,
                 "deploymentProfiles": [
                     {
                         "id": "profile-weblogic-multi-ap",
@@ -153,10 +177,14 @@ def build_release() -> None:
                         "weblogic": {
                             "localPath": "D:\\Build\\PMCForcastSystemEAR.ear",
                             "redeployEnabled": True,
+                            "uploadMode": "auto",
+                            "autoStartOnDeploy": True,
                             "remotePathTemplate": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_{ap}.ear/app/PMCForcastSystemEAR_{ap}.ear",
                             "appNameTemplate": "PMCForcastSystemEAR_{ap}",
                             "timeoutSeconds": 300,
                             "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
+                            "deployPath": "/management/weblogic/{version}/edit/appDeployments",
+                            "startPath": "/management/weblogic/{version}/domainRuntime/deploymentManager/appDeploymentRuntimes/{app}/start",
                             "requestBodyJson": "",
                             "apTargets": [
                                 {
@@ -164,14 +192,14 @@ def build_release() -> None:
                                     "apCode": "7011",
                                     "remotePath": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7011.ear/app/PMCForcastSystemEAR_7011.ear",
                                     "appName": "PMCForcastSystemEAR_7011",
-                                    "targets": "",
+                                    "targets": "test1",
                                 },
                                 {
                                     "id": "ap-7013",
                                     "apCode": "7013",
                                     "remotePath": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7013.ear/app/PMCForcastSystemEAR_7013.ear",
                                     "appName": "PMCForcastSystemEAR_7013",
-                                    "targets": "",
+                                    "targets": "test2",
                                 },
                             ],
                         },

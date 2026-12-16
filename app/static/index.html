@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Windows 本機 SFTP 檔案上傳工具</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.0" />
 </head>
 <body>
   <!-- 頂部導覽列 -->
@@ -12,7 +12,7 @@
     <div class="topbar-brand">
       <div class="brand-icon" aria-hidden="true">SFTP</div>
       <div>
-        <h1 class="brand-title">Windows 本機 SFTP 檔案上傳工具 <small class="version-tag">v1.2.0</small></h1>
+        <h1 class="brand-title">Windows 本機 SFTP 檔案上傳工具 <small class="version-tag">v1.3.0</small></h1>
         <p class="brand-subtitle">本機瀏覽器管理介面 · 固定監聽 127.0.0.1:<span id="header-http-port">----</span></p>
       </div>
     </div>
@@ -236,11 +236,29 @@
               <div class="sub-panel" style="margin-top: 0; margin-bottom: 14px;">
                 <label class="checkbox-label">
                   <input type="checkbox" id="profile-wl-redeploy-enabled" checked />
-                  <span>SFTP 檔案上傳成功後，自動觸發重新啟動對應 WebLogic AP (Redeploy)</span>
+                  <span>SFTP 上傳後自動重新啟動 / 部署 WebLogic AP (Redeploy / Deploy)</span>
                 </label>
-                <p class="form-hint" style="margin-top: 4px;">
+                <p class="form-hint" style="margin-top: 4px; margin-bottom: 10px;">
                   同一顆佈署檔統一套用此開關；勾選時下方每筆 AP 的「AP 名稱 (appName)」為必填，取消勾選則僅執行 SFTP 上傳。
                 </p>
+
+                <div id="profile-wl-strategy-fields">
+                  <div class="form-row">
+                    <div class="form-group flex-2" style="margin-bottom: 8px;">
+                      <label for="profile-wl-upload-mode" style="font-size: 12.5px;">檔案上傳與部署方式 (uploadMode)</label>
+                      <select id="profile-wl-upload-mode">
+                        <option value="auto">自動混合（既有 AP 走 SFTP + Redeploy；新 AP 走 REST 首次佈署）</option>
+                        <option value="rest_only">純 WebLogic REST 上傳佈署（免走 SFTP，新舊 AP 皆直接 REST 上傳）</option>
+                      </select>
+                    </div>
+                    <div class="form-group flex-1" style="margin-bottom: 8px; display: flex; align-items: flex-end;">
+                      <label class="checkbox-label" style="margin-bottom: 6px;">
+                        <input type="checkbox" id="profile-wl-autostart" checked />
+                        <span>新 AP 首次佈署後自動啟動</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <!-- {ap} 變數範本快速產生器 -->
@@ -291,16 +309,22 @@
               <div class="form-group" style="margin-top: 14px;">
                 <div class="flex-between">
                   <label>AP 目標清單 (apTargets) <span class="req">*</span></label>
-                  <button type="button" id="btn-add-ap-row" class="btn btn-sm btn-secondary">+ 單筆新增 AP</button>
+                  <div style="display: flex; gap: 6px;">
+                    <button type="button" id="btn-fetch-wl-targets" class="btn btn-sm btn-secondary" title="向選定 Server 的 WebLogic Admin 查詢可用 Servers 與 Clusters">
+                      🔍 讀取 WebLogic 可用 Targets
+                    </button>
+                    <button type="button" id="btn-add-ap-row" class="btn btn-sm btn-secondary">+ 單筆新增 AP</button>
+                  </div>
                 </div>
                 <p class="form-hint">
-                  每次觸發佈署時將從此清單<strong>單選 1 個 AP</strong> 執行；可拖曳或點擊上下按鈕調整 AP 按鈕顯示順序。
+                  每次觸發佈署時將從此清單<strong>單選 1 個 AP</strong> 執行；若該 AP 已被清除可自動轉為新 AP 首次佈署（Target 例如 <code>test1</code>、<code>PC01</code>）。
                 </p>
+                <datalist id="wl-targets-datalist"></datalist>
                 <div id="ap-targets-container" class="file-mappings-list"></div>
               </div>
 
               <details class="advanced-details">
-                <summary>WebLogic Redeploy 共用進階設定</summary>
+                <summary>WebLogic Redeploy / Deploy 共用進階設定</summary>
                 <div class="details-body">
                   <div class="form-row">
                     <div class="form-group flex-1">
@@ -310,6 +334,16 @@
                     <div class="form-group flex-2">
                       <label for="profile-wl-path">Redeploy API 路徑 <small class="text-muted">（{version}、{app} 自動取代）</small></label>
                       <input type="text" id="profile-wl-path" value="/management/weblogic/{version}/edit/appDeployments/{app}/redeploy" />
+                    </div>
+                  </div>
+                  <div class="form-row">
+                    <div class="form-group flex-1">
+                      <label for="profile-wl-deploy-path">新 AP 首次佈署 API 路徑</label>
+                      <input type="text" id="profile-wl-deploy-path" value="/management/weblogic/{version}/edit/appDeployments" />
+                    </div>
+                    <div class="form-group flex-1">
+                      <label for="profile-wl-start-path">啟動 AP API 路徑</label>
+                      <input type="text" id="profile-wl-start-path" value="/management/weblogic/{version}/domainRuntime/deploymentManager/appDeploymentRuntimes/{app}/start" />
                     </div>
                   </div>
                   <div class="form-group" style="margin-bottom: 0;">
@@ -401,6 +435,31 @@
               <p id="server-password-hint" class="form-hint">
                 密碼將以 UTF-8 Base64 編碼保存於本機 servers.json（注意：前後空白將完整保留，不會自動去除）。
               </p>
+            </div>
+
+            <!-- SSH 跳板機連線通道 (Jump Host) 設定區塊 -->
+            <div class="sub-panel" style="margin-bottom: 14px;">
+              <div class="sub-panel-title">SSH 跳板機連線通道 (Bastion / Jump Host，選填)</div>
+              <label class="checkbox-label">
+                <input type="checkbox" id="server-jump-enabled" />
+                <span>透過跳板機連線至此 Server（例如目標機受列管需經 FA5EDLDT 轉發 SFTP）</span>
+              </label>
+              <div id="server-jump-fields" class="hidden" style="margin-top: 10px;">
+                <div class="form-group" style="margin-bottom: 10px;">
+                  <label for="server-jump-server-select">選擇跳板機 Server <span class="req">*</span></label>
+                  <select id="server-jump-server-select">
+                    <option value="">-- 請選擇跳板機 Server --</option>
+                  </select>
+                  <p class="form-hint">直接引用 Server 清單中的既有跳板機（共用其 Host、帳號與密碼，不需重複維護）。</p>
+                </div>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="server-jump-tunnel-wl" />
+                  <span>WebLogic REST API (Admin URL) 亦經由跳板機轉發</span>
+                </label>
+                <p class="form-hint" style="margin-top: 4px; margin-bottom: 0;">
+                  若本機可直接連通 WebLogic Admin Port（如 7001）請保持不勾選；僅當 7001 亦受跳板管制時再勾選。
+                </p>
+              </div>
             </div>
 
             <!-- WebLogic Admin 連線設定區塊 -->
@@ -527,9 +586,40 @@
           <div id="confirm-ap-radio-group" class="ap-selector-pills"></div>
         </div>
 
+        <!-- WebLogic AP 存在性智慧預檢與佈署動作切換 (SPEC v1.3.0 5.1) -->
+        <div id="confirm-wl-inspect-box" class="wl-inspect-box hidden"></div>
+
+        <div id="confirm-wl-action-section" class="ap-selector-box hidden">
+          <div class="sub-panel-title" style="margin-bottom: 4px;">WebLogic 佈署動作：</div>
+          <div class="action-radio-group">
+            <label class="action-radio-item" id="confirm-action-pill-redeploy">
+              <input type="radio" name="confirm-wl-action-radio" value="redeploy" checked />
+              <span>更新現有 AP (Redeploy)</span>
+            </label>
+            <label class="action-radio-item" id="confirm-action-pill-deploy">
+              <input type="radio" name="confirm-wl-action-radio" value="deploy" />
+              <span>新 AP 首次佈署並啟動 (Deploy &amp; Start)</span>
+            </label>
+          </div>
+          <div id="confirm-wl-target-section" class="hidden" style="margin-top: 10px;">
+            <label for="confirm-wl-targets-input" style="font-size: 12.5px;">
+              新 AP 部署目標 Target <span class="req">*</span>
+              <small class="text-muted">（逗號分隔，例如 test1 或 PC01）</small>
+            </label>
+            <input type="text" id="confirm-wl-targets-input" placeholder="例如：test1" autocomplete="off" />
+            <div id="confirm-wl-target-chips" class="target-chips-wrap"></div>
+            <label class="checkbox-label" style="margin-top: 8px;">
+              <input type="checkbox" id="confirm-wl-save-target" checked />
+              <span>同時將此 Target 回存至此佈署設定（供下次自動帶入）</span>
+            </label>
+          </div>
+        </div>
+
         <div id="confirm-weblogic-notice" class="alert alert-warning hidden">
-          <strong>WebLogic AP 自動重啟已啟用：</strong><br />
-          當檔案 SFTP 上傳成功後，將自動對 <code id="confirm-wl-url">-</code> 的 AP「<strong id="confirm-wl-app">-</strong>」執行 Redeploy（此動作會影響線上服務）。
+          <strong>WebLogic 自動重啟 / 佈署已啟用：</strong><br />
+          <span id="confirm-wl-notice-detail">
+            當檔案 SFTP 上傳成功後，將自動對 <code id="confirm-wl-url">-</code> 的 AP「<strong id="confirm-wl-app">-</strong>」執行 Redeploy（此動作會影響線上服務）。
+          </span>
         </div>
 
         <div id="confirm-weblogic-skip-notice" class="alert alert-info hidden">
@@ -543,7 +633,8 @@
           <div><span class="meta-label">Server 名稱：</span><strong id="confirm-server-name">-</strong></div>
           <div><span class="meta-label">Server Host / Port：</span><code id="confirm-server-hostport">-</code></div>
           <div><span class="meta-label">登入帳號：</span><code id="confirm-server-user">-</code></div>
-          <div><span class="meta-label">WebLogic Redeploy：</span><span id="confirm-wl-summary">未啟用</span></div>
+          <div><span class="meta-label">連線通道：</span><span id="confirm-server-jump">本機直連</span></div>
+          <div><span class="meta-label">WebLogic 動作：</span><span id="confirm-wl-summary">未啟用</span></div>
         </div>
 
         <h3 class="section-subhead">即將上傳之檔案清單（共 <span id="confirm-file-count">0</span> 筆）：</h3>
@@ -578,7 +669,7 @@
         <div class="form-group">
           <label for="import-file-input">選擇設定備份檔 (.json) <span class="req">*</span></label>
           <input type="file" id="import-file-input" accept=".json,application/json" />
-          <p class="form-hint">支援本工具匯出之設定檔，完整向下相容 v1.0.0、v1.1.0 與 v1.2.0 格式。</p>
+          <p class="form-hint">支援本工具匯出之設定檔，完整向下相容 v1.0.0、v1.1.0、v1.2.0 與 v1.3.0 格式。</p>
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
@@ -606,6 +697,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=1.2.0"></script>
+  <script src="/static/app.js?v=1.3.0"></script>
 </body>
 </html>
