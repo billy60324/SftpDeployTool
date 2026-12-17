@@ -294,7 +294,6 @@ class ConfigStore:
                             "enabled": jh_enabled,
                             "jumpServerId": jh_srv_id,
                             "jumpServerName": srv_name_map.get(jh_srv_id, "") if jh_srv_id else "",
-                            "tunnelWeblogic": bool(jh_raw.get("tunnelWeblogic")) if jh_enabled else False,
                         },
                         "referencedBy": refs,
                         "referencedAsJumpBy": jump_refs,
@@ -314,7 +313,7 @@ class ConfigStore:
             )
 
     def get_server_with_credentials(self, server_id: str) -> dict[str, Any]:
-        """僅供後端內部執行連線測試或建立工作快照使用，包含解碼後的 SFTP、WebLogic 與跳板機鏈密碼。"""
+        """僅供後端內部執行連線測試或建立工作快照使用，包含解碼後的 SFTP、WebLogic 與單層跳板機密碼。"""
         with self._lock:
             srv_map = {s["id"]: s for s in self._servers}
             target = srv_map.get(server_id)
@@ -334,19 +333,9 @@ class ConfigStore:
 
             jh_cfg = copied.get("jumpHost") or default_server_jump_host_config()
             copied["jumpHost"] = copy.deepcopy(jh_cfg)
-
-            jump_chain_inner_to_outer: list[dict[str, Any]] = []
-            visited_ids: set[str] = {server_id}
-            cur_jh = jh_cfg
-            while cur_jh.get("enabled") and cur_jh.get("jumpServerId"):
-                hop_id = str(cur_jh["jumpServerId"])
-                if hop_id in visited_ids:
-                    raise AppError(
-                        ErrorCode.CONFIG_INVALID,
-                        "偵測到跳板機循環引用。",
-                        status_code=400,
-                    )
-                visited_ids.add(hop_id)
+            copied["jumpServer"] = None
+            if jh_cfg.get("enabled") and jh_cfg.get("jumpServerId"):
+                hop_id = str(jh_cfg["jumpServerId"])
                 hop_srv = srv_map.get(hop_id)
                 if hop_srv is None:
                     raise AppError(
@@ -354,20 +343,14 @@ class ConfigStore:
                         f"找不到設定的跳板機 Server：{hop_id}",
                         status_code=404,
                     )
-                jump_chain_inner_to_outer.append(
-                    {
-                        "id": hop_srv["id"],
-                        "name": hop_srv["name"],
-                        "host": hop_srv["host"],
-                        "port": hop_srv["port"],
-                        "username": hop_srv["username"],
-                        "password": decode_password_base64(hop_srv["passwordBase64"]),
-                    }
-                )
-                cur_jh = hop_srv.get("jumpHost") or default_server_jump_host_config()
-
-            # 反轉為從最外層跳板機到最內層跳板機的順序（Local -> Hop1 -> Hop2 -> Target）
-            copied["jumpChain"] = list(reversed(jump_chain_inner_to_outer))
+                copied["jumpServer"] = {
+                    "id": hop_srv["id"],
+                    "name": hop_srv["name"],
+                    "host": hop_srv["host"],
+                    "port": hop_srv["port"],
+                    "username": hop_srv["username"],
+                    "password": decode_password_base64(hop_srv["passwordBase64"]),
+                }
             return copied
 
     def list_profiles(self) -> list[dict[str, Any]]:
@@ -1046,56 +1029,6 @@ class ConfigStore:
             )
             self._profiles = reordered
             return self.list_profiles()
-
-    def update_profile_ap_target_targets(
-        self,
-        profile_id: str,
-        ap_target_id: str,
-        targets: str,
-    ) -> dict[str, Any]:
-        """更新 WebLogic 模式佈署設定中單一 AP 的 targets 並原子保存 (SPEC v1.3.0 5.2)。"""
-        clean_targets = (targets or "").strip()
-        with self._lock:
-            target_idx: Optional[int] = None
-            for idx, p in enumerate(self._profiles):
-                if p["id"] == profile_id:
-                    target_idx = idx
-                    break
-            if target_idx is None:
-                raise AppError(
-                    ErrorCode.PROFILE_NOT_FOUND,
-                    f"找不到指定的佈署設定：{profile_id}",
-                    status_code=404,
-                )
-
-            updated_profiles = copy.deepcopy(self._profiles)
-            prof = updated_profiles[target_idx]
-            if prof.get("mode") != ProfileMode.WEBLOGIC:
-                return copy.deepcopy(prof)
-
-            ap_list = (prof.get("weblogic") or {}).get("apTargets", [])
-            found_ap = False
-            for ap in ap_list:
-                if ap.get("id") == ap_target_id:
-                    ap["targets"] = clean_targets
-                    found_ap = True
-                    break
-            if not found_ap:
-                raise AppError(
-                    ErrorCode.CONFIG_INVALID,
-                    f"找不到指定的目標 AP：{ap_target_id}",
-                    status_code=400,
-                )
-
-            atomic_write_json(
-                self.deployments_path,
-                {
-                    "schemaVersion": CURRENT_SCHEMA_VERSION,
-                    "deploymentProfiles": updated_profiles,
-                },
-            )
-            self._profiles = updated_profiles
-            return copy.deepcopy(prof)
 
     def delete_profile(self, profile_id: str) -> None:
         """刪除佈署設定。"""

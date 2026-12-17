@@ -134,7 +134,6 @@ def build_release() -> None:
                         "jumpHost": {
                             "enabled": False,
                             "jumpServerId": "",
-                            "tunnelWeblogic": False,
                         },
                     },
                     {
@@ -153,7 +152,6 @@ def build_release() -> None:
                         "jumpHost": {
                             "enabled": True,
                             "jumpServerId": "srv-jump-fa5edldt",
-                            "tunnelWeblogic": False,
                         },
                     },
                 ],
@@ -177,14 +175,10 @@ def build_release() -> None:
                         "weblogic": {
                             "localPath": "D:\\Build\\PMCForcastSystemEAR.ear",
                             "redeployEnabled": True,
-                            "uploadMode": "auto",
-                            "autoStartOnDeploy": True,
                             "remotePathTemplate": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_{ap}.ear/app/PMCForcastSystemEAR_{ap}.ear",
                             "appNameTemplate": "PMCForcastSystemEAR_{ap}",
                             "timeoutSeconds": 300,
                             "redeployPath": "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy",
-                            "deployPath": "/management/weblogic/{version}/edit/appDeployments",
-                            "startPath": "/management/weblogic/{version}/domainRuntime/deploymentManager/appDeploymentRuntimes/{app}/start",
                             "requestBodyJson": "",
                             "apTargets": [
                                 {
@@ -192,14 +186,14 @@ def build_release() -> None:
                                     "apCode": "7011",
                                     "remotePath": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7011.ear/app/PMCForcastSystemEAR_7011.ear",
                                     "appName": "PMCForcastSystemEAR_7011",
-                                    "targets": "test1",
+                                    "targets": "",
                                 },
                                 {
                                     "id": "ap-7013",
                                     "apCode": "7013",
                                     "remotePath": "/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7013.ear/app/PMCForcastSystemEAR_7013.ear",
                                     "appName": "PMCForcastSystemEAR_7013",
-                                    "targets": "test2",
+                                    "targets": "",
                                 },
                             ],
                         },

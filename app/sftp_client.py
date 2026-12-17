@@ -12,7 +12,7 @@ from typing import Any, Optional
 import paramiko
 
 from app.errors import AppError, ErrorCode
-from app.ssh_tunnel import JumpHop, SshJumpTunnel, parse_jump_hops
+from app.ssh_tunnel import JumpHop, SshJumpTunnel, parse_jump_hop
 
 CONNECT_TIMEOUT_SEC = 15.0
 AUTH_TIMEOUT_SEC = 30.0
@@ -57,7 +57,7 @@ class SftpSession:
         connect_timeout: float = CONNECT_TIMEOUT_SEC,
         auth_timeout: float = AUTH_TIMEOUT_SEC,
         transfer_timeout: float = TRANSFER_TIMEOUT_SEC,
-        jump_hops: Optional[list[dict[str, Any]]] = None,
+        jump_host: Optional[dict[str, Any]] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -66,7 +66,7 @@ class SftpSession:
         self.connect_timeout = connect_timeout
         self.auth_timeout = auth_timeout
         self.transfer_timeout = transfer_timeout
-        self.jump_hops: list[JumpHop] = parse_jump_hops(jump_hops)
+        self.jump_hop: Optional[JumpHop] = parse_jump_hop(jump_host)
 
         self._jump_tunnel: Optional[SshJumpTunnel] = None
         self._sock: Optional[Any] = None
@@ -75,15 +75,14 @@ class SftpSession:
 
     def connect(self) -> None:
         """
-        建立 TCP 連線（直連或經 SSH 跳板通道）、SSH 交握、密碼認證與開啟 SFTP 子系統。
+        建立 TCP 連線（直連或經單層 SSH 跳板通道）、SSH 交握、密碼認證與開啟 SFTP 子系統。
         失敗時拋出 AppError（代碼為 SFTP_TIMEOUT / SFTP_AUTH_FAILED / SFTP_CONNECTION_FAILED）。
         """
-        if self.jump_hops:
+        if self.jump_hop is not None:
             tunnel = SshJumpTunnel(
-                hops=self.jump_hops,
+                hop=self.jump_hop,
                 connect_timeout=self.connect_timeout,
                 auth_timeout=self.auth_timeout,
-                error_domain="sftp",
             )
             try:
                 tunnel.connect()
@@ -498,11 +497,11 @@ def test_sftp_server_connection(
     password: str,
     connect_timeout: float = CONNECT_TIMEOUT_SEC,
     auth_timeout: float = AUTH_TIMEOUT_SEC,
-    jump_hops: Optional[list[dict[str, Any]]] = None,
+    jump_host: Optional[dict[str, Any]] = None,
 ) -> dict[str, str]:
     """
     測試已保存的 Server 連線資訊 (SPEC 11.1, 15.2, 15.6, v1.3.0 3.3)：
-    驗證能否建立 SFTP 連線及完成認證（支援直連或經 SSH 跳板機）。
+    驗證能否建立 SFTP 連線及完成認證（支援直連或單層 SSH 跳板機）。
     """
     session = SftpSession(
         host=host,
@@ -511,15 +510,15 @@ def test_sftp_server_connection(
         password=password,
         connect_timeout=connect_timeout,
         auth_timeout=auth_timeout,
-        jump_hops=jump_hops,
+        jump_host=jump_host,
     )
     try:
         session.connect()
-        if session.jump_hops:
-            hop_chain = " → ".join(f"{h.name} ({h.host}:{h.port})" for h in session.jump_hops)
+        if session.jump_hop is not None:
+            hop = session.jump_hop
             return {
                 "status": "OK",
-                "message": f"[1/2] 跳板機 {hop_chain} 認證成功 → [2/2] 目標機 {host}:{port} SFTP 認證成功。",
+                "message": f"[1/2] 跳板機 {hop.name} ({hop.host}:{hop.port}) 認證成功 → [2/2] 目標機 {host}:{port} SFTP 認證成功。",
             }
         return {
             "status": "OK",

@@ -2,8 +2,6 @@
 
 (function () {
   const DEFAULT_WL_PATH = "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy";
-  const DEFAULT_WL_DEPLOY_PATH = "/management/weblogic/{version}/edit/appDeployments";
-  const DEFAULT_WL_START_PATH = "/management/weblogic/{version}/domainRuntime/deploymentManager/appDeploymentRuntimes/{app}/start";
 
   // 全域狀態
   const state = {
@@ -14,11 +12,6 @@
     pollTimer: null,
     pendingConfirmProfileId: null,
     pendingConfirmApTargetId: null,
-    pendingDeployAction: "redeploy",
-    pendingInspectResult: null,
-    pendingInspectLoading: false,
-    pendingInspectError: null,
-    pendingInspectReqSeq: 0,
     historyPage: 1,
     historyPageSize: 20,
     historyTotal: 0,
@@ -92,23 +85,10 @@
     return ` <span class="status-pill status-running">AP: ${escapeHtml(selectedAp.apCode)}</span>`;
   }
 
-  function formatActionExecutedBadgeHtml(wl) {
-    if (!wl || !wl.actionExecuted) return "";
-    const labels = {
-      redeploy: "Redeploy",
-      redeploy_rest: "純 REST Redeploy",
-      deploy_and_start: "新 AP 佈署並啟動",
-      deploy: "新 AP 佈署",
-    };
-    const label = labels[wl.actionExecuted] || wl.actionExecuted;
-    return ` <span class="status-pill status-neutral">${escapeHtml(label)}</span>`;
-  }
-
   function formatJumpSummaryText(jumpHost) {
     if (!jumpHost || !jumpHost.enabled) return "本機直連";
     const via = jumpHost.jumpServerName || jumpHost.jumpServerId || "跳板機";
-    const scope = jumpHost.tunnelWeblogic ? "SFTP + WebLogic 皆經跳板" : "僅 SFTP 經跳板 / WebLogic 直連";
-    return `經由 ${via}（${scope}）`;
+    return `經由 ${via} (SFTP 跳板)`;
   }
 
   function renderWeblogicLogsHtml(logs) {
@@ -213,7 +193,9 @@
     const sel = document.getElementById("server-jump-server-select");
     if (!sel) return;
     const prevVal = selectedJumpId || sel.value || "";
-    const candidates = state.servers.filter((s) => s.id !== excludeServerId);
+    const candidates = state.servers.filter(
+      (s) => s.id !== excludeServerId && !(s.jumpHost && s.jumpHost.enabled)
+    );
     sel.innerHTML =
       `<option value="">-- 請選擇跳板機 Server --</option>` +
       candidates
@@ -263,7 +245,7 @@
 
         const jh = srv.jumpHost || {};
         const jhBadgeHtml = jh.enabled
-          ? `<div style="margin-top:4px;"><span class="jump-badge" title="${escapeHtml(formatJumpSummaryText(jh))}">🔀 經由 ${escapeHtml(jh.jumpServerName || jh.jumpServerId)}</span></div>`
+          ? `<div style="margin-top:4px;"><span class="jump-badge">🔀 經由 ${escapeHtml(jh.jumpServerName || jh.jumpServerId)}</span></div>`
           : "";
 
         const wl = srv.weblogic || {};
@@ -360,7 +342,6 @@
     document.getElementById("server-password-input").value = "";
     document.getElementById("server-jump-enabled").checked = false;
     renderJumpServerSelect("", "");
-    document.getElementById("server-jump-tunnel-wl").checked = false;
     updateJumpHostFieldsVisibility();
     document.getElementById("server-wl-url-input").value = "";
     document.getElementById("server-wl-ver-input").value = "12.2.1.3.0";
@@ -392,7 +373,6 @@
     document.getElementById("server-password-input").value = "";
     document.getElementById("server-jump-enabled").checked = Boolean(jh.enabled);
     renderJumpServerSelect(srv.id, jh.jumpServerId || "");
-    document.getElementById("server-jump-tunnel-wl").checked = Boolean(jh.tunnelWeblogic);
     updateJumpHostFieldsVisibility();
     document.getElementById("server-wl-url-input").value = wl.adminUrl || "";
     document.getElementById("server-wl-ver-input").value = wl.restVersion || "12.2.1.3.0";
@@ -432,7 +412,6 @@
     document.getElementById("server-password-input").value = "";
     document.getElementById("server-jump-enabled").checked = Boolean(jh.enabled);
     renderJumpServerSelect("", jh.jumpServerId || "");
-    document.getElementById("server-jump-tunnel-wl").checked = Boolean(jh.tunnelWeblogic);
     updateJumpHostFieldsVisibility();
     document.getElementById("server-wl-url-input").value = wl.adminUrl || "";
     document.getElementById("server-wl-ver-input").value = wl.restVersion || "12.2.1.3.0";
@@ -471,10 +450,8 @@
     const portStr = document.getElementById("server-port-input").value.trim();
     const username = document.getElementById("server-username-input").value.trim();
     const passwordRaw = document.getElementById("server-password-input").value;
-
     const jumpEnabled = document.getElementById("server-jump-enabled").checked;
     const jumpServerId = document.getElementById("server-jump-server-select").value.trim();
-    const jumpTunnelWl = document.getElementById("server-jump-tunnel-wl").checked;
 
     const wlUrl = document.getElementById("server-wl-url-input").value.trim();
     const wlVer = document.getElementById("server-wl-ver-input").value.trim() || "12.2.1.3.0";
@@ -499,7 +476,6 @@
       jumpHost: {
         enabled: jumpEnabled,
         jumpServerId: jumpEnabled ? jumpServerId : "",
-        tunnelWeblogic: jumpEnabled ? jumpTunnelWl : false,
       },
       weblogic: weblogicPayload,
     };
@@ -776,12 +752,7 @@
     }
 
     const redeployOn = document.getElementById("profile-wl-redeploy-enabled").checked;
-    const uploadMode = document.getElementById("profile-wl-upload-mode").value;
-    const isRestOnly = redeployOn && uploadMode === "rest_only";
     const appNameReqMark = redeployOn ? `<span class="req">*</span>` : `<span class="text-muted">（選填）</span>`;
-    const remotePathReqMark = isRestOnly
-      ? `<span class="text-muted">（純 REST 模式可留空）</span>`
-      : `<span class="req">*</span>`;
 
     container.innerHTML = state.apDrafts
       .map((item, idx) => {
@@ -810,69 +781,18 @@
                 <input type="text" class="input-ap-appname" value="${escapeHtml(item.appName)}" placeholder="如：PMCForcastSystemEAR_7011" />
               </div>
               <div>
-                <label style="font-size:12px;">Targets <span class="text-muted">（新 AP 佈署必填）</span></label>
-                <input type="text" class="input-ap-targets" list="wl-targets-datalist" value="${escapeHtml(item.targets)}" placeholder="如：test1 或 PC01" />
+                <label style="font-size:12px;">Targets <span class="text-muted">（選填，留空沿用）</span></label>
+                <input type="text" class="input-ap-targets" value="${escapeHtml(item.targets)}" placeholder="如：AdminServer,Cluster1" />
               </div>
             </div>
             <div>
-              <label style="font-size:12px;">該 AP 遠端目標絕對路徑 (remotePath) ${remotePathReqMark}</label>
+              <label style="font-size:12px;">該 AP 遠端目標絕對路徑 (remotePath) <span class="req">*</span></label>
               <input type="text" class="input-ap-remotepath" value="${escapeHtml(item.remotePath)}" placeholder="如：/product/WLS12214_domain/servers/AdminServer/upload/PMCForcastSystemEAR_7011.ear/app/PMCForcastSystemEAR_7011.ear" />
             </div>
           </div>
         `;
       })
       .join("");
-  }
-
-  function updateWeblogicStrategyVisibility() {
-    const redeployOn = document.getElementById("profile-wl-redeploy-enabled").checked;
-    const fieldsEl = document.getElementById("profile-wl-strategy-fields");
-    if (fieldsEl) {
-      fieldsEl.classList.toggle("hidden", !redeployOn);
-    }
-    if (!redeployOn) {
-      document.getElementById("profile-wl-upload-mode").value = "auto";
-    }
-  }
-
-  async function handleFetchWeblogicTargets() {
-    const serverId = document.getElementById("profile-server-select").value.trim();
-    if (!serverId) {
-      showToast("請先選擇目標 Server，再讀取 WebLogic 可用 Targets。", true);
-      return;
-    }
-    const btn = document.getElementById("btn-fetch-wl-targets");
-    const origText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "讀取中...";
-    try {
-      const res = await apiRequest(
-        "GET",
-        `/api/servers/${encodeURIComponent(serverId)}/weblogic/targets`
-      );
-      const targets = res.targets || [];
-      const datalist = document.getElementById("wl-targets-datalist");
-      if (datalist) {
-        datalist.innerHTML = targets
-          .map(
-            (t) =>
-              `<option value="${escapeHtml(t.name)}">${escapeHtml(t.type === "cluster" ? "Cluster" : "Server")}: ${escapeHtml(t.name)}</option>`
-          )
-          .join("");
-      }
-      if (targets.length === 0) {
-        showToast("已連線 WebLogic，但未查詢到任何 Servers 或 Clusters。", true);
-      } else {
-        showToast(
-          `已讀取 ${targets.length} 個可用 Targets（${targets.map((t) => t.name).join("、")}），可直接於下方 Targets 欄選取！`
-        );
-      }
-    } catch (err) {
-      showToast("讀取 WebLogic Targets 失敗：" + err.message, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = origText;
-    }
   }
 
   function handleInferApTemplate() {
@@ -970,22 +890,17 @@
 
     document.getElementById("profile-wl-local-path").value = "";
     document.getElementById("profile-wl-redeploy-enabled").checked = true;
-    document.getElementById("profile-wl-upload-mode").value = "auto";
-    document.getElementById("profile-wl-autostart").checked = true;
     document.getElementById("profile-wl-remote-tpl").value = "";
     document.getElementById("profile-wl-app-tpl").value = "";
     document.getElementById("profile-wl-batch-codes").value = "";
     document.getElementById("profile-wl-timeout").value = "300";
     document.getElementById("profile-wl-path").value = DEFAULT_WL_PATH;
-    document.getElementById("profile-wl-deploy-path").value = DEFAULT_WL_DEPLOY_PATH;
-    document.getElementById("profile-wl-start-path").value = DEFAULT_WL_START_PATH;
     document.getElementById("profile-wl-body").value = "";
 
     state.fileDrafts = [{ id: "", localPath: "", remotePath: "" }];
     state.apDrafts = [{ id: "", apCode: "", remotePath: "", appName: "", targets: "" }];
 
     setSelectedProfileMode("standard");
-    updateWeblogicStrategyVisibility();
     updateSelectedServerPreview();
     renderFileMappingsDrafts();
     renderApTargetsDrafts();
@@ -1014,16 +929,11 @@
       document.getElementById("profile-wl-local-path").value = wl.localPath || "";
       document.getElementById("profile-wl-redeploy-enabled").checked =
         wl.redeployEnabled !== undefined ? Boolean(wl.redeployEnabled) : true;
-      document.getElementById("profile-wl-upload-mode").value = wl.uploadMode || "auto";
-      document.getElementById("profile-wl-autostart").checked =
-        wl.autoStartOnDeploy !== undefined ? Boolean(wl.autoStartOnDeploy) : true;
       document.getElementById("profile-wl-remote-tpl").value = wl.remotePathTemplate || "";
       document.getElementById("profile-wl-app-tpl").value = wl.appNameTemplate || "";
       document.getElementById("profile-wl-batch-codes").value = "";
       document.getElementById("profile-wl-timeout").value = String(wl.timeoutSeconds || 300);
       document.getElementById("profile-wl-path").value = wl.redeployPath || DEFAULT_WL_PATH;
-      document.getElementById("profile-wl-deploy-path").value = wl.deployPath || DEFAULT_WL_DEPLOY_PATH;
-      document.getElementById("profile-wl-start-path").value = wl.startPath || DEFAULT_WL_START_PATH;
       document.getElementById("profile-wl-body").value = wl.requestBodyJson || "";
 
       state.apDrafts = (wl.apTargets || []).map((ap) => ({
@@ -1043,20 +953,15 @@
       state.apDrafts = [{ id: "", apCode: "", remotePath: "", appName: "", targets: "" }];
       document.getElementById("profile-wl-local-path").value = "";
       document.getElementById("profile-wl-redeploy-enabled").checked = true;
-      document.getElementById("profile-wl-upload-mode").value = "auto";
-      document.getElementById("profile-wl-autostart").checked = true;
       document.getElementById("profile-wl-remote-tpl").value = "";
       document.getElementById("profile-wl-app-tpl").value = "";
       document.getElementById("profile-wl-batch-codes").value = "";
       document.getElementById("profile-wl-timeout").value = "300";
       document.getElementById("profile-wl-path").value = DEFAULT_WL_PATH;
-      document.getElementById("profile-wl-deploy-path").value = DEFAULT_WL_DEPLOY_PATH;
-      document.getElementById("profile-wl-start-path").value = DEFAULT_WL_START_PATH;
       document.getElementById("profile-wl-body").value = "";
     }
 
     setSelectedProfileMode(mode);
-    updateWeblogicStrategyVisibility();
     updateSelectedServerPreview();
     renderFileMappingsDrafts();
     renderApTargetsDrafts();
@@ -1090,14 +995,10 @@
       syncApDraftsFromInputs();
       const localPath = document.getElementById("profile-wl-local-path").value.trim();
       const redeployEnabled = document.getElementById("profile-wl-redeploy-enabled").checked;
-      const uploadMode = document.getElementById("profile-wl-upload-mode").value || "auto";
-      const autoStartOnDeploy = document.getElementById("profile-wl-autostart").checked;
       const remotePathTemplate = document.getElementById("profile-wl-remote-tpl").value.trim();
       const appNameTemplate = document.getElementById("profile-wl-app-tpl").value.trim();
       const timeoutStr = document.getElementById("profile-wl-timeout").value.trim();
       const redeployPath = document.getElementById("profile-wl-path").value.trim() || DEFAULT_WL_PATH;
-      const deployPath = document.getElementById("profile-wl-deploy-path").value.trim() || DEFAULT_WL_DEPLOY_PATH;
-      const startPath = document.getElementById("profile-wl-start-path").value.trim() || DEFAULT_WL_START_PATH;
       const requestBodyJson = document.getElementById("profile-wl-body").value.trim();
 
       const apTargets = state.apDrafts.map((ap) => {
@@ -1118,14 +1019,10 @@
         weblogic: {
           localPath,
           redeployEnabled,
-          uploadMode: redeployEnabled ? uploadMode : "auto",
-          autoStartOnDeploy,
           remotePathTemplate,
           appNameTemplate,
           timeoutSeconds: timeoutStr ? Number(timeoutStr) : 300,
           redeployPath,
-          deployPath,
-          startPath,
           requestBodyJson,
           apTargets,
         },
@@ -1232,9 +1129,7 @@
           const wl = prof.weblogic || {};
           const aps = wl.apTargets || [];
           const redeployPill = wl.redeployEnabled
-            ? wl.uploadMode === "rest_only"
-              ? `<span class="status-pill status-running">純 REST 佈署</span>`
-              : `<span class="status-pill status-running">自動 Redeploy / 智慧佈署</span>`
+            ? `<span class="status-pill status-running">自動 Redeploy</span>`
             : `<span class="status-pill status-neutral">僅上傳 SFTP</span>`;
           modeSummaryHtml = `<div style="margin-top:4px;"><span class="status-pill status-succeeded">WebLogic 多 AP (${aps.length})</span> ${redeployPill}</div>`;
 
@@ -1309,9 +1204,7 @@
           const wl = prof.weblogic || {};
           const aps = wl.apTargets || [];
           const wlBadge = wl.redeployEnabled
-            ? wl.uploadMode === "rest_only"
-              ? `<span class="status-pill status-running">純 REST 上傳佈署</span>`
-              : `<span class="status-pill status-running">智慧 Redeploy / 新 AP 佈署</span>`
+            ? `<span class="status-pill status-running">上傳後自動 Redeploy</span>`
             : `<span class="status-pill status-neutral">僅上傳 SFTP (不重啟)</span>`;
 
           const apChipsHtml = aps
@@ -1396,11 +1289,6 @@
     }
 
     state.pendingConfirmProfileId = prof.id;
-    state.pendingDeployAction = "redeploy";
-    state.pendingInspectResult = null;
-    state.pendingInspectLoading = false;
-    state.pendingInspectError = null;
-
     if (prof.mode === "weblogic") {
       const aps = (prof.weblogic && prof.weblogic.apTargets) || [];
       if (aps.length === 0) {
@@ -1415,182 +1303,6 @@
 
     renderConfirmDeployModalContent();
     document.getElementById("confirm-deploy-modal").classList.remove("hidden");
-    if (prof.mode === "weblogic" && prof.weblogic && prof.weblogic.redeployEnabled) {
-      inspectConfirmDeployTarget();
-    }
-  }
-
-  function renderConfirmActionAndTargetsUi() {
-    const prof = state.profiles.find((p) => p.id === state.pendingConfirmProfileId);
-    if (!prof) return;
-    const wl = prof.weblogic || {};
-    const aps = wl.apTargets || [];
-    const currentAp = aps.find((a) => a.id === state.pendingConfirmApTargetId) || aps[0];
-    const isWlActive = prof.mode === "weblogic" && Boolean(wl.redeployEnabled) && Boolean(currentAp);
-
-    const inspectBox = document.getElementById("confirm-wl-inspect-box");
-    const actionSection = document.getElementById("confirm-wl-action-section");
-    const targetSection = document.getElementById("confirm-wl-target-section");
-    const wlNotice = document.getElementById("confirm-weblogic-notice");
-    const wlSkipNotice = document.getElementById("confirm-weblogic-skip-notice");
-    const wlSummary = document.getElementById("confirm-wl-summary");
-    const filesTbody = document.getElementById("confirm-files-tbody");
-
-    if (!isWlActive) {
-      inspectBox.classList.add("hidden");
-      actionSection.classList.add("hidden");
-      targetSection.classList.add("hidden");
-      return;
-    }
-
-    // 1. 預檢結果卡片
-    inspectBox.classList.remove("hidden", "inspect-loading", "inspect-redeploy", "inspect-deploy", "inspect-error");
-    if (state.pendingInspectLoading) {
-      inspectBox.classList.add("inspect-loading");
-      inspectBox.innerHTML = `<strong>⏳ 正在偵測 WebLogic AP 狀態...</strong> 查詢 <code>${escapeHtml(currentAp.appName)}</code> 是否已部署於 WebLogic。`;
-    } else if (state.pendingInspectError) {
-      inspectBox.classList.add("inspect-error");
-      inspectBox.innerHTML = `<strong>⚠ 無法自動偵測 AP 狀態：</strong>${escapeHtml(state.pendingInspectError)}<div class="text-muted" style="font-size:12px; margin-top:4px;">您仍可手動選擇下方佈署動作繼續執行。</div>`;
-    } else if (state.pendingInspectResult) {
-      const insp = state.pendingInspectResult;
-      if (insp.exists) {
-        inspectBox.classList.add("inspect-redeploy");
-        const stLabel = insp.state ? `（目前狀態：<code>${escapeHtml(insp.state)}</code>）` : "";
-        const tgtLabel =
-          insp.currentTargets && insp.currentTargets.length > 0
-            ? ` · 目前 Targets：<code>${escapeHtml(insp.currentTargets.join(", "))}</code>`
-            : "";
-        inspectBox.innerHTML = `<strong>✅ 偵測到既有 AP：</strong><code>${escapeHtml(currentAp.appName)}</code>${stLabel}${tgtLabel}，建議執行「更新現有 AP (Redeploy)」。`;
-      } else {
-        inspectBox.classList.add("inspect-deploy");
-        inspectBox.innerHTML = `<strong>🆕 WebLogic 尚未部署此 AP（或已因閒置被清除）：</strong><code>${escapeHtml(currentAp.appName)}</code>，已自動切換為「新 AP 首次佈署並啟動 (Deploy &amp; Start)」。`;
-      }
-    } else {
-      inspectBox.classList.add("hidden");
-    }
-
-    // 2. 佈署動作選擇與 Target 設定
-    actionSection.classList.remove("hidden");
-    const action = state.pendingDeployAction === "deploy" ? "deploy" : "redeploy";
-    document.querySelectorAll('input[name="confirm-wl-action-radio"]').forEach((r) => {
-      r.checked = r.value === action;
-    });
-    document.getElementById("confirm-action-pill-redeploy").classList.toggle("selected", action === "redeploy");
-    document.getElementById("confirm-action-pill-deploy").classList.toggle("selected", action === "deploy");
-
-    const srv = state.servers.find((s) => s.id === prof.serverId) || {};
-    const srvWl = srv.weblogic || {};
-    const noticeDetail = document.getElementById("confirm-wl-notice-detail");
-    const isRestOnly = wl.uploadMode === "rest_only";
-
-    if (action === "deploy") {
-      targetSection.classList.remove("hidden");
-      const chipsEl = document.getElementById("confirm-wl-target-chips");
-      const targetsInput = document.getElementById("confirm-wl-targets-input");
-      const availTargets = (state.pendingInspectResult && state.pendingInspectResult.availableTargets) || [];
-      const curVal = targetsInput.value.trim();
-
-      if (availTargets.length > 0) {
-        chipsEl.innerHTML =
-          `<span class="text-muted" style="font-size:12px; align-self:center;">可用 Targets：</span>` +
-          availTargets
-            .map((t) => {
-              const isAct = curVal
-                .split(",")
-                .map((x) => x.trim())
-                .includes(t.name);
-              return `<button type="button" class="target-chip-btn ${isAct ? "active" : ""}" data-pick-target="${escapeHtml(t.name)}">${escapeHtml(t.name)}</button>`;
-            })
-            .join("");
-      } else {
-        chipsEl.innerHTML = `<span class="text-muted" style="font-size:12px;">（可手動輸入 Target 名稱，例如 test1 或 PC01）</span>`;
-      }
-
-      wlNotice.classList.remove("hidden");
-      wlSkipNotice.classList.add("hidden");
-      const autoStartText = wl.autoStartOnDeploy !== false ? "並自動啟動 AP" : "（不自動啟動）";
-      noticeDetail.innerHTML = `將透過 WebLogic REST Multipart 直接上傳至 <code>${escapeHtml(srvWl.adminUrl || "-")}</code>，首次部署新 AP「<strong>${escapeHtml(currentAp.appName || "-")}</strong>」${autoStartText}。`;
-      wlSummary.innerHTML = `<span class="status-pill status-succeeded">新 AP 首次佈署 (${escapeHtml(currentAp.appName)})</span>`;
-
-      filesTbody.innerHTML = `
-        <tr>
-          <td>#1</td>
-          <td><code>${escapeHtml(wl.localPath)}</code></td>
-          <td><code>(WebLogic REST Multipart 上傳：${escapeHtml(currentAp.appName)})</code></td>
-        </tr>
-      `;
-    } else {
-      targetSection.classList.add("hidden");
-      wlNotice.classList.remove("hidden");
-      wlSkipNotice.classList.add("hidden");
-      if (isRestOnly) {
-        noticeDetail.innerHTML = `將跳過 SFTP，直接透過 WebLogic REST Multipart 對 <code>${escapeHtml(srvWl.adminUrl || "-")}</code> 的 AP「<strong>${escapeHtml(currentAp.appName || "-")}</strong>」執行 Redeploy。`;
-        wlSummary.innerHTML = `<span class="status-pill status-running">純 REST Redeploy (${escapeHtml(currentAp.appName)})</span>`;
-        filesTbody.innerHTML = `
-          <tr>
-            <td>#1</td>
-            <td><code>${escapeHtml(wl.localPath)}</code></td>
-            <td><code>(WebLogic REST Multipart 上傳：${escapeHtml(currentAp.appName)})</code></td>
-          </tr>
-        `;
-      } else {
-        noticeDetail.innerHTML = `當檔案 SFTP 上傳成功後，將自動對 <code>${escapeHtml(srvWl.adminUrl || "-")}</code> 的 AP「<strong>${escapeHtml(currentAp.appName || "-")}</strong>」執行 Redeploy（此動作會影響線上服務）。`;
-        wlSummary.innerHTML = `<span class="status-pill status-running">SFTP + Redeploy (${escapeHtml(currentAp.appName)})</span>`;
-        filesTbody.innerHTML = `
-          <tr>
-            <td>#1</td>
-            <td><code>${escapeHtml(wl.localPath)}</code></td>
-            <td><code>${escapeHtml(currentAp.remotePath)}</code></td>
-          </tr>
-        `;
-      }
-    }
-  }
-
-  async function inspectConfirmDeployTarget() {
-    const profileId = state.pendingConfirmProfileId;
-    const apId = state.pendingConfirmApTargetId;
-    const prof = state.profiles.find((p) => p.id === profileId);
-    if (!prof || prof.mode !== "weblogic" || !prof.weblogic || !prof.weblogic.redeployEnabled) {
-      return;
-    }
-
-    const reqSeq = ++state.pendingInspectReqSeq;
-    state.pendingInspectLoading = true;
-    state.pendingInspectError = null;
-    state.pendingInspectResult = null;
-    renderConfirmActionAndTargetsUi();
-
-    const aps = prof.weblogic.apTargets || [];
-    const currentAp = aps.find((a) => a.id === apId) || aps[0];
-    document.getElementById("confirm-wl-targets-input").value = (currentAp && currentAp.targets) || "";
-
-    try {
-      const qs = apId ? `?apTargetId=${encodeURIComponent(apId)}` : "";
-      const res = await apiRequest(
-        "GET",
-        `/api/profiles/${encodeURIComponent(profileId)}/weblogic-status${qs}`
-      );
-      if (reqSeq !== state.pendingInspectReqSeq) return;
-      state.pendingInspectLoading = false;
-      state.pendingInspectResult = res;
-      state.pendingDeployAction = res.recommendedAction === "deploy" ? "deploy" : "redeploy";
-
-      if (!document.getElementById("confirm-wl-targets-input").value.trim()) {
-        if (res.configuredTargets) {
-          document.getElementById("confirm-wl-targets-input").value = res.configuredTargets;
-        } else if (res.currentTargets && res.currentTargets.length > 0) {
-          document.getElementById("confirm-wl-targets-input").value = res.currentTargets.join(",");
-        }
-      }
-      renderConfirmActionAndTargetsUi();
-    } catch (err) {
-      if (reqSeq !== state.pendingInspectReqSeq) return;
-      state.pendingInspectLoading = false;
-      state.pendingInspectError = err.message;
-      state.pendingDeployAction = "redeploy";
-      renderConfirmActionAndTargetsUi();
-    }
   }
 
   function renderConfirmDeployModalContent() {
@@ -1612,6 +1324,7 @@
     const wlSummary = document.getElementById("confirm-wl-summary");
     const selectedApSpan = document.getElementById("confirm-selected-ap");
     const filesTbody = document.getElementById("confirm-files-tbody");
+    const srvWl = srv.weblogic || {};
 
     if (prof.mode === "weblogic") {
       const wl = prof.weblogic || {};
@@ -1638,29 +1351,30 @@
         ? `<span class="status-pill status-running">AP: ${escapeHtml(currentAp.apCode)}</span>`
         : "-";
 
-      document.getElementById("confirm-file-count").textContent = "1";
       if (wl.redeployEnabled && currentAp) {
-        renderConfirmActionAndTargetsUi();
+        wlNotice.classList.remove("hidden");
+        wlSkipNotice.classList.add("hidden");
+        document.getElementById("confirm-wl-url").textContent = srvWl.adminUrl || "-";
+        document.getElementById("confirm-wl-app").textContent = currentAp.appName || "-";
+        wlSummary.innerHTML = `<span class="status-pill status-running">啟用 (${escapeHtml(currentAp.appName)})</span>`;
       } else {
-        document.getElementById("confirm-wl-inspect-box").classList.add("hidden");
-        document.getElementById("confirm-wl-action-section").classList.add("hidden");
         wlNotice.classList.add("hidden");
         wlSkipNotice.classList.remove("hidden");
         wlSummary.textContent = "未啟用（僅 SFTP 上傳）";
-        filesTbody.innerHTML = currentAp
-          ? `
-            <tr>
-              <td>#1</td>
-              <td><code>${escapeHtml(wl.localPath)}</code></td>
-              <td><code>${escapeHtml(currentAp.remotePath)}</code></td>
-            </tr>
-          `
-          : "";
       }
+
+      document.getElementById("confirm-file-count").textContent = "1";
+      filesTbody.innerHTML = currentAp
+        ? `
+          <tr>
+            <td>#1</td>
+            <td><code>${escapeHtml(wl.localPath)}</code></td>
+            <td><code>${escapeHtml(currentAp.remotePath)}</code></td>
+          </tr>
+        `
+        : "";
     } else {
       apSection.classList.add("hidden");
-      document.getElementById("confirm-wl-inspect-box").classList.add("hidden");
-      document.getElementById("confirm-wl-action-section").classList.add("hidden");
       wlNotice.classList.add("hidden");
       wlSkipNotice.classList.add("hidden");
       selectedApSpan.textContent = "無（一般檔案上傳）";
@@ -1685,7 +1399,6 @@
   function closeConfirmDeployModal() {
     state.pendingConfirmProfileId = null;
     state.pendingConfirmApTargetId = null;
-    state.pendingInspectReqSeq += 1;
     document.getElementById("confirm-deploy-modal").classList.add("hidden");
   }
 
@@ -1693,28 +1406,9 @@
     const profileId = state.pendingConfirmProfileId;
     if (!profileId) return;
 
-    const prof = state.profiles.find((p) => p.id === profileId);
     const reqBody = { profileId };
     if (state.pendingConfirmApTargetId) {
       reqBody.apTargetId = state.pendingConfirmApTargetId;
-    }
-
-    let savedTargetToProfile = false;
-    if (prof && prof.mode === "weblogic" && prof.weblogic && prof.weblogic.redeployEnabled) {
-      const action = state.pendingDeployAction === "deploy" ? "deploy" : "redeploy";
-      reqBody.deployAction = action;
-      if (action === "deploy") {
-        const tgtOverride = document.getElementById("confirm-wl-targets-input").value.trim();
-        if (!tgtOverride) {
-          showToast("新 AP 首次佈署必須指定部署目標 Target（例如 test1 或 PC01）。", true);
-          document.getElementById("confirm-wl-targets-input").focus();
-          return;
-        }
-        reqBody.targetsOverride = tgtOverride;
-        const saveFlag = document.getElementById("confirm-wl-save-target").checked;
-        reqBody.saveTargetToProfile = saveFlag;
-        savedTargetToProfile = saveFlag;
-      }
     }
 
     const btn = document.getElementById("btn-confirm-deploy");
@@ -1724,9 +1418,6 @@
       closeConfirmDeployModal();
       switchTab("tab-deploy");
       showToast(`已建立佈署工作：${res.jobId}`);
-      if (savedTargetToProfile) {
-        await loadAllData();
-      }
       startPollingJob(res.jobId);
     } catch (err) {
       showToast("無法啟動佈署：" + err.message, true);
@@ -1811,13 +1502,12 @@
       `<strong>${escapeHtml(job.profileName || "-")}</strong> <code>${escapeHtml(job.profileId || "-")}</code>` +
       formatSelectedApBadgeHtml(job.selectedAp);
     const jumpDesc = srv.jumpHost && srv.jumpHost.enabled ? ` · 🔀 ${formatJumpSummaryText(srv.jumpHost)}` : "";
-    document.getElementById("job-meta-server").textContent =
-      `${srv.name || "-"} (${srv.host || "-"}:${srv.port || "-"} · ${srv.username || "-"}${jumpDesc})`;
+    document.getElementById("job-meta-server").textContent = `${srv.name || "-"} (${srv.host || "-"}:${srv.port || "-"} · ${srv.username || "-"}${jumpDesc})`;
     document.getElementById("job-meta-created").textContent = job.createdAt || "-";
     document.getElementById("job-meta-current-file").textContent = uploadingFile
       ? uploadingFile.localPath
       : wl.enabled && wl.status === "RUNNING"
-      ? `正在執行 WebLogic 操作 (${wl.appName})...`
+      ? `正在執行 WebLogic Redeploy (${wl.appName})...`
       : job.status === "RUNNING" || job.status === "QUEUED"
       ? "準備中..."
       : "已結束";
@@ -1865,7 +1555,6 @@
           <strong>Admin URL：</strong><code>${escapeHtml(wl.adminUrl || "-")}</code> ·
           <strong>AP 名稱：</strong><code>${escapeHtml(wl.appName || "-")}</code> ·
           <strong>Targets：</strong><code>${escapeHtml(wl.targets || "(沿用現有)")}</code>
-          ${formatActionExecutedBadgeHtml(wl)}
         </div>
         ${errText}
       `;
@@ -1912,7 +1601,7 @@
         const srv = item.server || {};
         const wl = item.weblogicRedeploy || {};
         const wlHtml = wl.enabled
-          ? `<div style="margin-top:4px; font-size:12px;">WL (<code>${escapeHtml(wl.appName)}</code>): ${getStatusBadgeHtml(wl.status)}${formatActionExecutedBadgeHtml(wl)}</div>`
+          ? `<div style="margin-top:4px; font-size:12px;">WL (<code>${escapeHtml(wl.appName)}</code>): ${getStatusBadgeHtml(wl.status)}</div>`
           : "";
         return `
           <tr>
@@ -2002,9 +1691,7 @@
           <div>
             <strong>Admin URL：</strong><code>${escapeHtml(wl.adminUrl || "-")}</code> ·
             <strong>AP 名稱：</strong><code>${escapeHtml(wl.appName || "-")}</code> ·
-            <strong>Targets：</strong><code>${escapeHtml(wl.targets || "(沿用現有)")}</code> ·
             <strong>時間：</strong>${escapeHtml(wl.startedAt || "-")} ~ ${escapeHtml(wl.finishedAt || "-")}
-            ${formatActionExecutedBadgeHtml(wl)}
           </div>
           ${errText}
         `;
@@ -2251,14 +1938,8 @@
     });
     document.getElementById("profile-wl-redeploy-enabled").addEventListener("change", () => {
       syncApDraftsFromInputs();
-      updateWeblogicStrategyVisibility();
       renderApTargetsDrafts();
     });
-    document.getElementById("profile-wl-upload-mode").addEventListener("change", () => {
-      syncApDraftsFromInputs();
-      renderApTargetsDrafts();
-    });
-    document.getElementById("btn-fetch-wl-targets").addEventListener("click", handleFetchWeblogicTargets);
     document.getElementById("btn-infer-ap-template").addEventListener("click", handleInferApTemplate);
     document.getElementById("btn-generate-ap-targets").addEventListener("click", handleGenerateApTargets);
     document.getElementById("profile-wl-batch-codes").addEventListener("keydown", (e) => {
@@ -2358,30 +2039,7 @@
       if (apId && apId !== state.pendingConfirmApTargetId) {
         state.pendingConfirmApTargetId = apId;
         renderConfirmDeployModalContent();
-        inspectConfirmDeployTarget();
       }
-    });
-    document.querySelectorAll('input[name="confirm-wl-action-radio"]').forEach((radio) => {
-      radio.addEventListener("change", () => {
-        state.pendingDeployAction = radio.value;
-        renderConfirmActionAndTargetsUi();
-      });
-    });
-    document.getElementById("confirm-wl-target-chips").addEventListener("click", (e) => {
-      const btn = e.target.closest("button[data-pick-target]");
-      if (!btn) return;
-      const targetName = btn.getAttribute("data-pick-target");
-      if (targetName) {
-        document.getElementById("confirm-wl-targets-input").value = targetName;
-        renderConfirmActionAndTargetsUi();
-      }
-    });
-    document.getElementById("confirm-wl-targets-input").addEventListener("input", () => {
-      const curVal = document.getElementById("confirm-wl-targets-input").value.trim();
-      const parts = curVal.split(",").map((x) => x.trim());
-      document.querySelectorAll("#confirm-wl-target-chips button[data-pick-target]").forEach((b) => {
-        b.classList.toggle("active", parts.includes(b.getAttribute("data-pick-target")));
-      });
     });
 
     // 委派表格與卡片動作按鈕

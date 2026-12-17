@@ -16,10 +16,7 @@ SUPPORTED_SCHEMA_VERSIONS = {1, 2, 3, 4}
 
 DEFAULT_WEBLOGIC_REST_VERSION = "12.2.1.3.0"
 DEFAULT_WEBLOGIC_REDEPLOY_PATH = "/management/weblogic/{version}/edit/appDeployments/{app}/redeploy"
-DEFAULT_WEBLOGIC_DEPLOY_PATH = "/management/weblogic/{version}/edit/appDeployments"
-DEFAULT_WEBLOGIC_START_PATH = "/management/weblogic/{version}/domainRuntime/deploymentManager/appDeploymentRuntimes/{app}/start"
 DEFAULT_WEBLOGIC_TIMEOUT_SECONDS = 300
-MAX_JUMP_HOPS = 5
 
 _DRIVE_ABS_RE = re.compile(r"^[a-zA-Z]:[\\/](?:[^\\/]+[\\/])*[^\\/]+$")
 _UNC_ABS_RE = re.compile(r"^\\\\[^\\/?*\"<>|]+\\[^\\/?*\"<>|]+(?:\\[^\\/?*\"<>|]+)+$")
@@ -31,19 +28,6 @@ class ProfileMode:
     STANDARD = "standard"
     WEBLOGIC = "weblogic"
     ALL = {STANDARD, WEBLOGIC}
-
-
-class WeblogicUploadMode:
-    AUTO = "auto"
-    REST_ONLY = "rest_only"
-    ALL = {AUTO, REST_ONLY}
-
-
-class WeblogicDeployAction:
-    AUTO = "auto"
-    REDEPLOY = "redeploy"
-    DEPLOY = "deploy"
-    ALL = {AUTO, REDEPLOY, DEPLOY}
 
 
 def is_strict_int(val: Any) -> bool:
@@ -62,11 +46,10 @@ def default_server_weblogic_config() -> dict[str, Any]:
 
 
 def default_server_jump_host_config() -> dict[str, Any]:
-    """回傳預設直連（未啟用跳板機）的 jumpHost 設定結構（供舊版向下相容與預設初始化使用）。"""
+    """回傳預設直連（未啟用跳板機）的單層 jumpHost 設定結構（供舊版向下相容使用）。"""
     return {
         "enabled": False,
         "jumpServerId": "",
-        "tunnelWeblogic": False,
     }
 
 
@@ -281,7 +264,7 @@ def validate_server_weblogic_record(raw_wl: Any, srv_id: str = "") -> dict[str, 
 
 def validate_server_jump_host_record(raw_jh: Any, srv_id: str = "") -> dict[str, Any]:
     """
-    驗證並正規化單筆 Server 的 jumpHost 設定區塊 (SPEC v1.3.0 3.2)。
+    驗證並正規化單筆 Server 的單層 jumpHost 設定區塊 (SPEC v1.3.0 3.2)。
     若為 None 或未提供，自動補齊預設直連結構（向下相容 v1.0.0 ~ v1.2.0）。
     """
     if raw_jh is None:
@@ -312,14 +295,6 @@ def validate_server_jump_host_record(raw_jh: Any, srv_id: str = "") -> dict[str,
         )
     jump_server_id = jump_srv_raw.strip()
 
-    tunnel_wl = raw_jh.get("tunnelWeblogic", False)
-    if not isinstance(tunnel_wl, bool):
-        raise AppError(
-            ErrorCode.CONFIG_INVALID,
-            f"Server ({srv_id}) 的 jumpHost.tunnelWeblogic 必須為布林值。",
-            status_code=400,
-        )
-
     if enabled:
         if not jump_server_id:
             raise AppError(
@@ -335,21 +310,19 @@ def validate_server_jump_host_record(raw_jh: Any, srv_id: str = "") -> dict[str,
             )
     else:
         jump_server_id = ""
-        tunnel_wl = False
 
     return {
         "enabled": enabled,
         "jumpServerId": jump_server_id,
-        "tunnelWeblogic": tunnel_wl,
     }
 
 
 def validate_servers_jump_host_references(servers: list[dict[str, Any]]) -> None:
     """
-    驗證整個 Server 清單中所有 jumpHost 引用關係 (SPEC v1.3.0 3.2)：
+    驗證整個 Server 清單中所有單層 jumpHost 引用關係 (SPEC v1.3.0 3.2)：
     - 引用的 jumpServerId 必須存在於清單中。
-    - 不可自我引用或形成循環引用（例如 A -> B -> A）。
-    - 跳板鏈最大深度不得超過 MAX_JUMP_HOPS。
+    - 不可自我引用。
+    - 嚴格單層：被指定為跳板機的 Server 本身不可再啟用 jumpHost（同步杜絕巢狀與循環引用）。
     """
     srv_map: dict[str, dict[str, Any]] = {s["id"]: s for s in servers}
 
@@ -358,49 +331,29 @@ def validate_servers_jump_host_references(servers: list[dict[str, Any]]) -> None
         if not jh.get("enabled"):
             continue
 
-        cur_id = srv["id"]
-        next_id = jh.get("jumpServerId", "")
-        if next_id not in srv_map:
+        jump_id = jh.get("jumpServerId", "")
+        if jump_id == srv["id"]:
             raise AppError(
                 ErrorCode.CONFIG_INVALID,
-                f"Server ({srv['name']}) 引用的跳板機 Server 不存在：{next_id}",
+                f"Server ({srv['name']}) 不可將自己設定為跳板機。",
                 status_code=400,
             )
 
-        visited: list[str] = [cur_id]
-        hop_count = 0
-        walk_id: Optional[str] = next_id
-        while walk_id:
-            if walk_id in visited:
-                chain_str = " → ".join(
-                    f"{srv_map[sid]['name']} ({sid})" if sid in srv_map else sid
-                    for sid in visited + [walk_id]
-                )
-                raise AppError(
-                    ErrorCode.CONFIG_INVALID,
-                    f"跳板機設定不可形成自我或循環引用：{chain_str}",
-                    status_code=400,
-                )
-            visited.append(walk_id)
-            hop_count += 1
-            if hop_count > MAX_JUMP_HOPS:
-                raise AppError(
-                    ErrorCode.CONFIG_INVALID,
-                    f"Server ({srv['name']}) 的跳板機串接層數超過上限（最多 {MAX_JUMP_HOPS} 層）。",
-                    status_code=400,
-                )
-            hop_srv = srv_map.get(walk_id)
-            if hop_srv is None:
-                raise AppError(
-                    ErrorCode.CONFIG_INVALID,
-                    f"跳板機鏈中的 Server 不存在：{walk_id}",
-                    status_code=400,
-                )
-            hop_jh = hop_srv.get("jumpHost") or default_server_jump_host_config()
-            if hop_jh.get("enabled"):
-                walk_id = hop_jh.get("jumpServerId") or ""
-            else:
-                walk_id = None
+        jump_srv = srv_map.get(jump_id)
+        if jump_srv is None:
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"Server ({srv['name']}) 引用的跳板機 Server 不存在：{jump_id}",
+                status_code=400,
+            )
+
+        hop_jh = jump_srv.get("jumpHost") or default_server_jump_host_config()
+        if hop_jh.get("enabled"):
+            raise AppError(
+                ErrorCode.CONFIG_INVALID,
+                f"目前僅支援單層跳板機：被選為跳板機的「{jump_srv['name']}」本身不得再啟用跳板機連線。",
+                status_code=400,
+            )
 
 
 def validate_profile_weblogic_redeploy_record(
@@ -598,14 +551,10 @@ def normalize_legacy_profile_dict(raw: dict[str, Any]) -> dict[str, Any]:
             "weblogic": {
                 "localPath": local_path,
                 "redeployEnabled": wl_legacy.get("enabled", False),
-                "uploadMode": WeblogicUploadMode.AUTO,
-                "autoStartOnDeploy": True,
                 "remotePathTemplate": remote_tpl,
                 "appNameTemplate": app_tpl,
                 "timeoutSeconds": wl_legacy.get("timeoutSeconds", DEFAULT_WEBLOGIC_TIMEOUT_SECONDS),
                 "redeployPath": wl_legacy.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH),
-                "deployPath": DEFAULT_WEBLOGIC_DEPLOY_PATH,
-                "startPath": DEFAULT_WEBLOGIC_START_PATH,
                 "requestBodyJson": wl_legacy.get("requestBodyJson", ""),
                 "apTargets": [
                     {
@@ -723,7 +672,7 @@ def validate_profile_weblogic_mode_block(
     allow_auto_ap_id: bool = False,
     existing_ap_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """驗證並正規化 mode == 'weblogic' 的 weblogic 多 AP 設定區塊 (SPEC v1.2.0 5.2, v1.3.0 4.1)。"""
+    """驗證並正規化 mode == 'weblogic' 的 weblogic 多 AP 設定區塊 (SPEC v1.2.0 5.2)。"""
     if not isinstance(raw_wl, dict):
         raise AppError(
             ErrorCode.CONFIG_INVALID,
@@ -738,32 +687,6 @@ def validate_profile_weblogic_mode_block(
         raise AppError(
             ErrorCode.CONFIG_INVALID,
             f"佈署設定 ({prof_id}) 的 weblogic.redeployEnabled 必須為布林值。",
-            status_code=400,
-        )
-
-    upload_mode_raw = raw_wl.get("uploadMode", WeblogicUploadMode.AUTO)
-    if upload_mode_raw is None or upload_mode_raw == "":
-        upload_mode_raw = WeblogicUploadMode.AUTO
-    if not isinstance(upload_mode_raw, str) or upload_mode_raw.strip() not in WeblogicUploadMode.ALL:
-        raise AppError(
-            ErrorCode.CONFIG_INVALID,
-            f"佈署設定 ({prof_id}) 的 weblogic.uploadMode 必須為 'auto' 或 'rest_only'。",
-            status_code=400,
-        )
-    upload_mode = upload_mode_raw.strip()
-
-    if upload_mode == WeblogicUploadMode.REST_ONLY and not redeploy_enabled:
-        raise AppError(
-            ErrorCode.CONFIG_INVALID,
-            f"佈署設定 ({prof_id}) 選擇「純 WebLogic REST 上傳佈署」時，必須啟用 WebLogic 自動重啟 / 佈署開關。",
-            status_code=400,
-        )
-
-    auto_start_on_deploy = raw_wl.get("autoStartOnDeploy", True)
-    if not isinstance(auto_start_on_deploy, bool):
-        raise AppError(
-            ErrorCode.CONFIG_INVALID,
-            f"佈署設定 ({prof_id}) 的 weblogic.autoStartOnDeploy 必須為布林值。",
             status_code=400,
         )
 
@@ -800,8 +723,6 @@ def validate_profile_weblogic_mode_block(
         )
 
     redeploy_path_raw = raw_wl.get("redeployPath", DEFAULT_WEBLOGIC_REDEPLOY_PATH)
-    if redeploy_path_raw is None:
-        redeploy_path_raw = DEFAULT_WEBLOGIC_REDEPLOY_PATH
     if not isinstance(redeploy_path_raw, str):
         raise AppError(
             ErrorCode.CONFIG_INVALID,
@@ -809,28 +730,6 @@ def validate_profile_weblogic_mode_block(
             status_code=400,
         )
     redeploy_path = redeploy_path_raw.strip() or DEFAULT_WEBLOGIC_REDEPLOY_PATH
-
-    deploy_path_raw = raw_wl.get("deployPath", DEFAULT_WEBLOGIC_DEPLOY_PATH)
-    if deploy_path_raw is None:
-        deploy_path_raw = DEFAULT_WEBLOGIC_DEPLOY_PATH
-    if not isinstance(deploy_path_raw, str):
-        raise AppError(
-            ErrorCode.CONFIG_INVALID,
-            f"佈署設定 ({prof_id}) 的 weblogic.deployPath 必須為字串。",
-            status_code=400,
-        )
-    deploy_path = deploy_path_raw.strip() or DEFAULT_WEBLOGIC_DEPLOY_PATH
-
-    start_path_raw = raw_wl.get("startPath", DEFAULT_WEBLOGIC_START_PATH)
-    if start_path_raw is None:
-        start_path_raw = DEFAULT_WEBLOGIC_START_PATH
-    if not isinstance(start_path_raw, str):
-        raise AppError(
-            ErrorCode.CONFIG_INVALID,
-            f"佈署設定 ({prof_id}) 的 weblogic.startPath 必須為字串。",
-            status_code=400,
-        )
-    start_path = start_path_raw.strip() or DEFAULT_WEBLOGIC_START_PATH
 
     body_raw = raw_wl.get("requestBodyJson", "")
     if body_raw is None:
@@ -913,19 +812,7 @@ def validate_profile_weblogic_mode_block(
             )
         seen_ap_codes.add(ap_code)
 
-        raw_remote_path = ap_item.get("remotePath", "")
-        if upload_mode == WeblogicUploadMode.REST_ONLY and redeploy_enabled:
-            if raw_remote_path is None:
-                raw_remote_path = ""
-            if not isinstance(raw_remote_path, str):
-                raise AppError(
-                    ErrorCode.CONFIG_INVALID,
-                    f"佈署設定 ({prof_id}) 中 AP ({ap_code}) 的 remotePath 必須為字串。",
-                    status_code=400,
-                )
-            remote_path = validate_remote_path(raw_remote_path) if raw_remote_path.strip() else ""
-        else:
-            remote_path = validate_remote_path(raw_remote_path)
+        remote_path = validate_remote_path(ap_item.get("remotePath"))
 
         app_name_raw = ap_item.get("appName", "")
         if app_name_raw is None:
@@ -976,14 +863,10 @@ def validate_profile_weblogic_mode_block(
     return {
         "localPath": local_path,
         "redeployEnabled": redeploy_enabled,
-        "uploadMode": upload_mode,
-        "autoStartOnDeploy": auto_start_on_deploy,
         "remotePathTemplate": remote_path_template,
         "appNameTemplate": app_name_template,
         "timeoutSeconds": timeout_raw,
         "redeployPath": redeploy_path,
-        "deployPath": deploy_path,
-        "startPath": start_path,
         "requestBodyJson": request_body_json,
         "apTargets": validated_ap_targets,
     }
@@ -1045,7 +928,7 @@ def validate_server_record(raw: Any) -> dict[str, Any]:
 
 
 def validate_servers_file_data(data: Any) -> dict[str, Any]:
-    """驗證 servers.json 結構、ID 唯一性與跳板機引用完整性，支援 schemaVersion 1、2、3 與 4。"""
+    """驗證 servers.json 結構、ID 唯一性與單層跳板機引用完整性，支援 schemaVersion 1、2、3 與 4。"""
     if not isinstance(data, dict):
         raise AppError(ErrorCode.CONFIG_INVALID, "servers.json 必須為 JSON 物件。")
     schema_version = data.get("schemaVersion")
